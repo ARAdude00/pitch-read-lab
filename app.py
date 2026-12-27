@@ -1,3 +1,5 @@
+import io
+import requests
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -6,6 +8,8 @@ import seaborn as sns
 import streamlit as st
 import lightgbm as lgb
 from sklearn.metrics import accuracy_score, log_loss
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
 from pybaseball import playerid_lookup, statcast_pitcher
 
 st.set_page_config(
@@ -14,27 +18,84 @@ st.set_page_config(
     layout="wide",
 )
 
+# Verified MLBAM IDs included where confirmed to skip slow registry lookups
 PRESET_PITCHERS = {
-    "Logan Gilbert": ("gilbert", "logan"),
-    "George Kirby": ("kirby", "george"),
-    "Bryan Woo": ("woo", "bryan"),
-    "Luis Castillo": ("castillo", "luis"),
-    "Bryce Miller": ("miller", "bryce"),
-    "Tarik Skubal": ("skubal", "tarik"),
-    "Paul Skenes": ("skenes", "paul"),
-    "Garrett Crochet": ("crochet", "garrett"),
+    "Logan Gilbert": ("gilbert", "logan", 669302),
+    "George Kirby": ("kirby", "george", 669923),
+    "Bryan Woo": ("woo", "bryan", 693433),
+    "Luis Castillo": ("castillo", "luis", None),
+    "Bryce Miller": ("miller", "bryce", None),
+    "Tarik Skubal": ("skubal", "tarik", 669373),
+    "Paul Skenes": ("skenes", "paul", None),
+    "Garrett Crochet": ("crochet", "garrett", None),
     "Look Up Any MLB Pitcher...": None,
 }
 
 SEASON_RANGES = {
-    "2026 Season": ("2026-03-25", "2026-10-01"),
-    "2025–2026 (2 Seasons)": ("2025-03-25", "2026-10-01"),
-    "2024–2026 (3 Seasons)": ("2024-03-25", "2026-10-01"),
+    "2026 Season": ("2026-03-25", "2026-10-01", [2026]),
+    "2025–2026 (2 Seasons)": ("2025-03-25", "2026-10-01", [2025, 2026]),
+    "2024–2026 (3 Seasons)": ("2024-03-25", "2026-10-01", [2024, 2025, 2026]),
+}
+
+ALL_COUNTS = [
+    "0-0", "0-1", "0-2",
+    "1-0", "1-1", "1-2",
+    "2-0", "2-1", "2-2",
+    "3-0", "3-1", "3-2",
+]
+
+HIT_EVENTS = {"single", "double", "triple", "home_run"}
+BB_EVENTS = {"walk", "intent_walk"}
+HBP_EVENTS = {"hit_by_pitch"}
+K_EVENTS = {"strikeout", "strikeout_double_play"}
+SF_EVENTS = {"sac_fly", "sac_fly_double_play"}
+SH_EVENTS = {"sac_bunt", "sac_bunt_double_play"}
+CI_EVENTS = {"catcher_interf"}
+ERR_EVENTS = {"field_error"}
+BIP_OUT_EVENTS = {
+    "field_out",
+    "force_out",
+    "grounded_into_double_play",
+    "double_play",
+    "triple_play",
+    "fielders_choice",
+    "fielders_choice_out",
+}
+PA_EVENTS = (
+    HIT_EVENTS
+    | BB_EVENTS
+    | HBP_EVENTS
+    | K_EVENTS
+    | SF_EVENTS
+    | SH_EVENTS
+    | CI_EVENTS
+    | ERR_EVENTS
+    | BIP_OUT_EVENTS
+)
+
+SWING_DESCS = {
+    "swinging_strike",
+    "swinging_strike_blocked",
+    "foul",
+    "foul_tip",
+    "hit_into_play",
+    "foul_bunt",
+    "missed_bunt",
+}
+WHIFF_DESCS = {
+    "swinging_strike",
+    "swinging_strike_blocked",
+    "foul_tip",
+    "missed_bunt",
+}
+
+SAVANT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 }
 
 
 def bucket_result(desc: str) -> str:
-    if desc in ("swinging_strike", "swinging_strike_blocked", "foul_tip", "missed_bunt"):
+    if desc in WHIFF_DESCS:
         return "Whiff"
     if desc == "called_strike":
         return "Called Strike"
@@ -45,25 +106,531 @@ def bucket_result(desc: str) -> str:
     return "Other"
 
 
-@st.cache_data(show_spinner="Downloading Statcast pitch data...", ttl=86400)
-def load_pitcher_data(last_name: str, first_name: str, start_dt: str, end_dt: str) -> pd.DataFrame:
-    lookup = playerid_lookup(last_name.strip().lower(), first_name.strip().lower())
-    if lookup.empty:
+def pitch_family(pitch_name: str) -> str:
+    name = str(pitch_name).lower()
+    if any(k in name for k in ("fastball", "sinker", "cutter")):
+        return "Fastball"
+    if any(k in name for k in ("slider", "sweeper", "curve", "slurve", "knuckle")):
+        return "Breaking"
+    if any(k in name for k in ("split", "change", "fork", "screw")):
+        return "Offspeed"
+    return "Other"
+
+
+def canonical_pitch_name(name: str) -> str:
+    raw = str(name).strip()
+    low = raw.lower()
+    mapping = {
+        "4-seam fastball": "4-Seam Fastball",
+        "4-seamer": "4-Seam Fastball",
+        "ff": "4-Seam Fastball",
+        "sinker": "Sinker",
+        "si": "Sinker",
+        "cutter": "Cutter",
+        "fc": "Cutter",
+        "slider": "Slider",
+        "sl": "Slider",
+        "sweeper": "Sweeper",
+        "st": "Sweeper",
+        "slurve": "Slurve",
+        "sv": "Slurve",
+        "curveball": "Curveball",
+        "cu": "Curveball",
+        "knuckle curve": "Knuckle Curve",
+        "kc": "Knuckle Curve",
+        "changeup": "Changeup",
+        "ch": "Changeup",
+        "split-finger": "Split-Finger",
+        "splitter": "Split-Finger",
+        "fs": "Split-Finger",
+    }
+    return mapping.get(low, raw)
+
+
+def count_group(balls: int, strikes: int) -> str:
+    if balls == 0 and strikes == 0:
+        return "First Pitch (0-0)"
+    if balls == 3 and strikes == 2:
+        return "Full (3-2)"
+    if strikes == 2:
+        return "Two Strikes"
+    if balls > strikes:
+        return "Hitter Ahead"
+    if strikes > balls:
+        return "Pitcher Ahead"
+    return "Even"
+
+
+def fmt_avg(val) -> str:
+    if val is None or pd.isna(val):
+        return "---"
+    return f"{val:.3f}".lstrip("0") if val < 1.0 else f"{val:.3f}"
+
+
+def fmt_pct(val) -> str:
+    if val is None or pd.isna(val):
+        return "---"
+    return f"{val * 100:.1f}%"
+
+
+def fmt_pct_already100(val) -> str:
+    if val is None or pd.isna(val):
+        return "---"
+    return f"{val:.1f}%"
+
+
+def format_player_name(raw_name: str) -> str:
+    s = str(raw_name).strip().strip('"')
+    if "," in s:
+        parts = [p.strip() for p in s.split(",", 1)]
+        return f"{parts[1]} {parts[0]}".strip()
+    return s
+
+
+def apply_base_filter(sub: pd.DataFrame, runners: str) -> pd.DataFrame:
+    if runners == "Bases Empty":
+        return sub[sub["on_1b"].isna() & sub["on_2b"].isna() & sub["on_3b"].isna()]
+    if runners == "Runners On":
+        return sub[sub["on_1b"].notna() | sub["on_2b"].notna() | sub["on_3b"].notna()]
+    if runners == "RISP (2nd/3rd)":
+        return sub[sub["on_2b"].notna() | sub["on_3b"].notna()]
+    return sub
+
+
+def fetch_savant_csv(url: str) -> pd.DataFrame:
+    try:
+        resp = requests.get(url, headers=SAVANT_HEADERS, timeout=20)
+        resp.raise_for_status()
+        text = resp.text.lstrip("\ufeff")
+        if not text.strip() or text.strip().startswith("<"):
+            return pd.DataFrame()
+        df_csv = pd.read_csv(io.StringIO(text))
+        df_csv.columns = [str(c).strip().lstrip("\ufeff") for c in df_csv.columns]
+        return df_csv
+    except Exception:
         return pd.DataFrame()
 
-    mlbam_id = int(
-        lookup.sort_values("mlb_played_last", ascending=False, na_position="last")
-        .iloc[0]["key_mlbam"]
+
+def extract_player_name_col(df_csv: pd.DataFrame) -> pd.Series:
+    for col in ("last_name, first_name", "player_name", "name"):
+        if col in df_csv.columns:
+            return df_csv[col].apply(format_player_name)
+    if "first_name" in df_csv.columns and "last_name" in df_csv.columns:
+        return (df_csv["first_name"].astype(str).str.strip() + " " + df_csv["last_name"].astype(str).str.strip())
+    return pd.Series(["Unknown"] * len(df_csv), index=df_csv.index)
+
+
+@st.cache_data(show_spinner="Downloading live MLB Statcast batter profiles & clustering archetypes...", ttl=86400)
+def load_statcast_batter_profiles(years_tuple: tuple[int, ...]):
+    """
+    Pulls real MLB Statcast batter pitch-arsenal stats and plate-discipline profiles
+    directly from Baseball Savant, aggregates across selected seasons, and runs K-Means
+    clustering to produce empirical hitter archetypes.
+    """
+    arsenal_frames = []
+    custom_frames = []
+
+    for yr in years_tuple:
+        url_ars = (
+            f"https://baseballsavant.mlb.com/leaderboard/pitch-arsenal-stats"
+            f"?type=batter&pitchType=&year={yr}&team=&min=10&csv=true"
+        )
+        df_a = fetch_savant_csv(url_ars)
+        if not df_a.empty:
+            df_a["season_year"] = yr
+            arsenal_frames.append(df_a)
+
+        url_cust = (
+            f"https://baseballsavant.mlb.com/leaderboard/custom"
+            f"?year={yr}&type=batter&filter=&min=50"
+            f"&selections=pa,k_percent,bb_percent,xwoba,barrel_batted_rate,hard_hit_percent,"
+            f"oz_swing_percent,z_swing_percent,z_swing_miss_percent,oz_swing_miss_percent,whiff_percent"
+            f"&chart=false&x=pa&y=pa&r=no&chartType=beeswarm&csv=true"
+        )
+        df_c = fetch_savant_csv(url_cust)
+        if not df_c.empty:
+            df_c["season_year"] = yr
+            custom_frames.append(df_c)
+
+    if not arsenal_frames:
+        return None
+
+    ars = pd.concat(arsenal_frames, ignore_index=True)
+    ars["batter_name"] = extract_player_name_col(ars)
+
+    id_col = "player_id" if "player_id" in ars.columns else None
+    if id_col is None:
+        return None
+    ars["player_id"] = pd.to_numeric(ars["player_id"], errors="coerce")
+    ars = ars.dropna(subset=["player_id"]).copy()
+    ars["player_id"] = ars["player_id"].astype(int)
+
+    pitch_col = "pitch_name" if "pitch_name" in ars.columns else ("pitch_type" if "pitch_type" in ars.columns else None)
+    if pitch_col is None:
+        return None
+    ars["pitch_name"] = ars[pitch_col].apply(canonical_pitch_name)
+    ars["pitch_family"] = ars["pitch_name"].apply(pitch_family)
+
+    for num_c in ("pitches", "pa", "run_value", "run_value_per_100", "whiff_percent", "woba", "ba", "slg", "k_percent"):
+        if num_c in ars.columns:
+            ars[num_c] = pd.to_numeric(ars[num_c], errors="coerce")
+        else:
+            ars[num_c] = np.nan
+
+    ars["pitches"] = ars["pitches"].fillna(0.0)
+    ars["pa"] = ars["pa"].fillna(0.0)
+
+    # Auto-verify sign convention of run_value_per_100 against wOBA so positive ALWAYS = better for batter
+    valid_sign = ars[["run_value_per_100", "woba", "pitches"]].dropna()
+    valid_sign = valid_sign[valid_sign["pitches"] >= 40]
+    rv_sign = 1.0
+    if len(valid_sign) >= 30:
+        corr = valid_sign["run_value_per_100"].corr(valid_sign["woba"])
+        if pd.notna(corr) and corr < 0:
+            rv_sign = -1.0
+
+    # Derive pitch-level run_value if missing
+    ars["signed_rv"] = np.where(
+        ars["run_value"].notna(),
+        ars["run_value"] * rv_sign,
+        (ars["run_value_per_100"].fillna(0.0) * rv_sign) * (ars["pitches"] / 100.0),
     )
+
+    # Aggregate pitch-arsenal stats across the selected season window per (batter, pitch_name)
+    ars["whiff_x_p"] = ars["whiff_percent"].fillna(0.0) * ars["pitches"]
+    ars["woba_x_pa"] = ars["woba"].fillna(0.0) * ars["pa"]
+    ars["has_whiff_p"] = np.where(ars["whiff_percent"].notna(), ars["pitches"], 0.0)
+    ars["has_woba_pa"] = np.where(ars["woba"].notna(), ars["pa"], 0.0)
+
+    ars_agg = (
+        ars.groupby(["player_id", "pitch_name", "pitch_family"], as_index=False)
+        .agg(
+            batter_name=("batter_name", "last"),
+            pitches=("pitches", "sum"),
+            pa=("pa", "sum"),
+            signed_rv=("signed_rv", "sum"),
+            whiff_x_p=("whiff_x_p", "sum"),
+            has_whiff_p=("has_whiff_p", "sum"),
+            woba_x_pa=("woba_x_pa", "sum"),
+            has_woba_pa=("has_woba_pa", "sum"),
+        )
+    )
+    ars_agg["batter_rv100"] = np.where(
+        ars_agg["pitches"] > 0, (ars_agg["signed_rv"] / ars_agg["pitches"]) * 100.0, 0.0
+    )
+    ars_agg["whiff_percent"] = np.where(
+        ars_agg["has_whiff_p"] > 0, ars_agg["whiff_x_p"] / ars_agg["has_whiff_p"], np.nan
+    )
+    ars_agg["woba"] = np.where(
+        ars_agg["has_woba_pa"] > 0, ars_agg["woba_x_pa"] / ars_agg["has_woba_pa"], np.nan
+    )
+
+    # Aggregate pitch-family level per batter (Fastball / Breaking / Offspeed)
+    fam_agg = (
+        ars_agg.groupby(["player_id", "pitch_family"], as_index=False)
+        .agg(
+            pitches=("pitches", "sum"),
+            signed_rv=("signed_rv", "sum"),
+            whiff_x_p=("whiff_x_p", "sum"),
+            has_whiff_p=("has_whiff_p", "sum"),
+        )
+    )
+    fam_agg["batter_rv100"] = np.where(
+        fam_agg["pitches"] > 0, (fam_agg["signed_rv"] / fam_agg["pitches"]) * 100.0, 0.0
+    )
+    fam_agg["whiff_percent"] = np.where(
+        fam_agg["has_whiff_p"] > 0, fam_agg["whiff_x_p"] / fam_agg["has_whiff_p"], np.nan
+    )
+
+    fam_pivot_rv = fam_agg.pivot(index="player_id", columns="pitch_family", values="batter_rv100").fillna(0.0)
+    for f_col in ("Fastball", "Breaking", "Offspeed"):
+        if f_col not in fam_pivot_rv.columns:
+            fam_pivot_rv[f_col] = 0.0
+    fam_pivot_rv = fam_pivot_rv[["Fastball", "Breaking", "Offspeed"]].rename(
+        columns={"Fastball": "fb_rv100", "Breaking": "brk_rv100", "Offspeed": "off_rv100"}
+    )
+
+    # Build master batter discipline profile table
+    if custom_frames:
+        cust = pd.concat(custom_frames, ignore_index=True)
+        cust["batter_name"] = extract_player_name_col(cust)
+        cust["player_id"] = pd.to_numeric(cust.get("player_id"), errors="coerce")
+        cust = cust.dropna(subset=["player_id"]).copy()
+        cust["player_id"] = cust["player_id"].astype(int)
+
+        rate_cols = [
+            "k_percent", "bb_percent", "xwoba", "barrel_batted_rate", "hard_hit_percent",
+            "oz_swing_percent", "z_swing_percent", "z_swing_miss_percent", "whiff_percent",
+        ]
+        cust["pa"] = pd.to_numeric(cust.get("pa"), errors="coerce").fillna(0.0)
+        for rc in rate_cols:
+            if rc in cust.columns:
+                cust[rc] = pd.to_numeric(cust[rc], errors="coerce")
+            else:
+                cust[rc] = np.nan
+
+        # PA-weighted aggregation across years
+        agg_dict = {"batter_name": ("batter_name", "last"), "pa": ("pa", "sum")}
+        for rc in rate_cols:
+            cust[f"_w_{rc}"] = cust[rc].fillna(0.0) * cust["pa"]
+            cust[f"_p_{rc}"] = np.where(cust[rc].notna(), cust["pa"], 0.0)
+            agg_dict[f"_w_{rc}"] = (f"_w_{rc}", "sum")
+            agg_dict[f"_p_{rc}"] = (f"_p_{rc}", "sum")
+
+        batters = cust.groupby("player_id", as_index=False).agg(**agg_dict)
+        for rc in rate_cols:
+            batters[rc] = np.where(
+                batters[f"_p_{rc}"] > 0, batters[f"_w_{rc}"] / batters[f"_p_{rc}"], np.nan
+            )
+            batters = batters.drop(columns=[f"_w_{rc}", f"_p_{rc}"])
+    else:
+        # Fallback if custom leaderboard is unreachable: derive from pitch-arsenal totals
+        batters = (
+            ars_agg.groupby("player_id", as_index=False)
+            .agg(
+                batter_name=("batter_name", "last"),
+                pa=("pa", "sum"),
+                whiff_x_p=("whiff_x_p", "sum"),
+                has_whiff_p=("has_whiff_p", "sum"),
+                woba_x_pa=("woba_x_pa", "sum"),
+                has_woba_pa=("has_woba_pa", "sum"),
+            )
+        )
+        batters["whiff_percent"] = np.where(batters["has_whiff_p"] > 0, batters["whiff_x_p"] / batters["has_whiff_p"], np.nan)
+        batters["xwoba"] = np.where(batters["has_woba_pa"] > 0, batters["woba_x_pa"] / batters["has_woba_pa"], np.nan)
+        for rc in ("k_percent", "bb_percent", "barrel_batted_rate", "hard_hit_percent", "oz_swing_percent", "z_swing_percent", "z_swing_miss_percent"):
+            batters[rc] = np.nan
+        batters = batters.drop(columns=["whiff_x_p", "has_whiff_p", "woba_x_pa", "has_woba_pa"])
+
+    batters = batters.merge(fam_pivot_rv.reset_index(), on="player_id", how="inner")
+
+    # Normalize percent columns in case Savant returns 0-1 decimals instead of 0-100
+    for pc in ("k_percent", "bb_percent", "barrel_batted_rate", "hard_hit_percent", "oz_swing_percent", "z_swing_percent", "z_swing_miss_percent", "whiff_percent"):
+        if pc in batters.columns and batters[pc].notna().any():
+            if batters[pc].median() <= 1.0:
+                batters[pc] = batters[pc] * 100.0
+
+    # Keep established hitters (>= 120 PA in 1 yr, >= 200 PA in 2-3 yrs) for clean clustering
+    min_pa_cluster = 120 if len(years_tuple) == 1 else 200
+    min_pa_dropdown = 75 if len(years_tuple) == 1 else 120
+    batters = batters[batters["pa"] >= min_pa_dropdown].copy()
+    if len(batters) < 25:
+        return None
+
+    # League averages across qualified hitters
+    qual_mask = batters["pa"] >= min_pa_cluster
+    qual = batters[qual_mask].copy() if qual_mask.sum() >= 30 else batters.copy()
+
+    cluster_feats = [
+        "oz_swing_percent",
+        "whiff_percent",
+        "z_swing_miss_percent",
+        "bb_percent",
+        "barrel_batted_rate",
+        "fb_rv100",
+        "brk_rv100",
+        "off_rv100",
+    ]
+    available_feats = [c for c in cluster_feats if qual[c].notna().sum() >= max(20, int(len(qual) * 0.5))]
+    if len(available_feats) < 3:
+        available_feats = ["fb_rv100", "brk_rv100", "off_rv100"]
+
+    # Impute any isolated NaNs with league medians before scaling
+    medians = qual[available_feats].median()
+    X_qual = qual[available_feats].fillna(medians)
+    scaler = StandardScaler()
+    X_qual_s = scaler.fit_transform(X_qual)
+
+    n_clusters = 5 if len(qual) >= 50 else 3
+    km = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+    km.fit(X_qual_s)
+
+    # Assign every hitter in dropdown to nearest K-Means centroid
+    X_all = batters[available_feats].fillna(medians)
+    batters["cluster_id"] = km.predict(scaler.transform(X_all))
+
+    # Auto-label clusters deterministically from real standardized centroids
+    centroids = pd.DataFrame(km.cluster_centers_, columns=available_feats)
+    remaining = list(range(n_clusters))
+    label_map = {}
+
+    def pick_cluster(score_series: pd.Series, label: str):
+        nonlocal remaining
+        if not remaining:
+            return
+        best_cid = score_series.loc[remaining].idxmax()
+        label_map[int(best_cid)] = label
+        remaining.remove(int(best_cid))
+
+    # 1. Power / Damage Threats: high Barrel% + strong Fastball/overall RV
+    power_score = (
+        centroids.get("barrel_batted_rate", pd.Series(0.0, index=centroids.index)) * 1.3
+        + centroids.get("fb_rv100", pd.Series(0.0, index=centroids.index)) * 0.9
+        + centroids.get("brk_rv100", pd.Series(0.0, index=centroids.index)) * 0.5
+    )
+    pick_cluster(power_score, "Power / Damage Threats")
+
+    # 2. Contact / Bat-to-Ball Pests: lowest Whiff% and In-Zone Whiff%
+    contact_score = (
+        -centroids.get("whiff_percent", pd.Series(0.0, index=centroids.index)) * 1.2
+        - centroids.get("z_swing_miss_percent", pd.Series(0.0, index=centroids.index)) * 1.0
+    )
+    pick_cluster(contact_score, "Contact / Low-Whiff Pests")
+
+    # 3. Aggressive Free-Swingers: highest Chase% (O-Swing%) + high Whiff%
+    chase_score = (
+        centroids.get("oz_swing_percent", pd.Series(0.0, index=centroids.index)) * 1.4
+        + centroids.get("whiff_percent", pd.Series(0.0, index=centroids.index)) * 0.5
+        - centroids.get("bb_percent", pd.Series(0.0, index=centroids.index)) * 0.6
+    )
+    pick_cluster(chase_score, "Aggressive Chasers")
+
+    # 4. Patient / Disciplined Hitters: highest BB% + lowest Chase%
+    patient_score = (
+        centroids.get("bb_percent", pd.Series(0.0, index=centroids.index)) * 1.3
+        - centroids.get("oz_swing_percent", pd.Series(0.0, index=centroids.index)) * 1.1
+    )
+    pick_cluster(patient_score, "Patient / Disciplined")
+
+    # 5. Remaining cluster(s)
+    for idx_rem, cid in enumerate(remaining):
+        label_map[int(cid)] = "Balanced / Everyday Hitters" if idx_rem == 0 else f"Hitter Group {cid + 1}"
+
+    batters["archetype"] = batters["cluster_id"].map(label_map)
+
+    # Compute real cluster-level pitch-type & pitch-family tables
+    ars_with_arch = ars_agg.merge(batters[["player_id", "archetype"]], on="player_id", how="inner")
+    cluster_pitch = (
+        ars_with_arch.groupby(["archetype", "pitch_name"], as_index=False)
+        .agg(
+            pitches=("pitches", "sum"),
+            signed_rv=("signed_rv", "sum"),
+            whiff_x_p=("whiff_x_p", "sum"),
+            has_whiff_p=("has_whiff_p", "sum"),
+        )
+    )
+    cluster_pitch["batter_rv100"] = np.where(
+        cluster_pitch["pitches"] > 0, (cluster_pitch["signed_rv"] / cluster_pitch["pitches"]) * 100.0, 0.0
+    )
+    cluster_pitch["whiff_percent"] = np.where(
+        cluster_pitch["has_whiff_p"] > 0, cluster_pitch["whiff_x_p"] / cluster_pitch["has_whiff_p"], np.nan
+    )
+
+    cluster_fam = (
+        ars_with_arch.groupby(["archetype", "pitch_family"], as_index=False)
+        .agg(
+            pitches=("pitches", "sum"),
+            signed_rv=("signed_rv", "sum"),
+            whiff_x_p=("whiff_x_p", "sum"),
+            has_whiff_p=("has_whiff_p", "sum"),
+        )
+    )
+    cluster_fam["batter_rv100"] = np.where(
+        cluster_fam["pitches"] > 0, (cluster_fam["signed_rv"] / cluster_fam["pitches"]) * 100.0, 0.0
+    )
+    cluster_fam["whiff_percent"] = np.where(
+        cluster_fam["has_whiff_p"] > 0, cluster_fam["whiff_x_p"] / cluster_fam["has_whiff_p"], np.nan
+    )
+
+    # Cluster summary table with real example hitters (top 5 by PA)
+    summary_rows = []
+    for arch, grp in batters.groupby("archetype"):
+        top_examples = grp.sort_values("pa", ascending=False)["batter_name"].head(5).tolist()
+        summary_rows.append({
+            "Archetype": arch,
+            "Hitters": len(grp),
+            "Chase%": grp["oz_swing_percent"].mean(),
+            "Whiff%": grp["whiff_percent"].mean(),
+            "Z-Whiff%": grp["z_swing_miss_percent"].mean(),
+            "BB%": grp["bb_percent"].mean(),
+            "Barrel%": grp["barrel_batted_rate"].mean(),
+            "xwOBA": grp["xwoba"].mean(),
+            "vs FB (RV/100)": grp["fb_rv100"].mean(),
+            "vs Brk (RV/100)": grp["brk_rv100"].mean(),
+            "vs Off (RV/100)": grp["off_rv100"].mean(),
+            "Example MLB Hitters": ", ".join(top_examples),
+        })
+    cluster_summary = pd.DataFrame(summary_rows).sort_values("xwOBA", ascending=False).reset_index(drop=True)
+
+    league_stats = {
+        "chase_mean": float(batters["oz_swing_percent"].mean()) if batters["oz_swing_percent"].notna().any() else 28.5,
+        "chase_std": float(batters["oz_swing_percent"].std()) if batters["oz_swing_percent"].notna().sum() > 5 else 5.5,
+        "whiff_mean": float(batters["whiff_percent"].mean()) if batters["whiff_percent"].notna().any() else 24.5,
+        "whiff_std": float(batters["whiff_percent"].std()) if batters["whiff_percent"].notna().sum() > 5 else 5.5,
+        "bb_mean": float(batters["bb_percent"].mean()) if batters["bb_percent"].notna().any() else 8.5,
+        "barrel_mean": float(batters["barrel_batted_rate"].mean()) if batters["barrel_batted_rate"].notna().any() else 8.0,
+        "xwoba_mean": float(batters["xwoba"].mean()) if batters["xwoba"].notna().any() else 0.315,
+    }
+    if league_stats["chase_std"] <= 0.1 or pd.isna(league_stats["chase_std"]):
+        league_stats["chase_std"] = 5.5
+    if league_stats["whiff_std"] <= 0.1 or pd.isna(league_stats["whiff_std"]):
+        league_stats["whiff_std"] = 5.5
+
+    return {
+        "batters": batters.sort_values("batter_name").reset_index(drop=True),
+        "ars_agg": ars_agg,
+        "fam_agg": fam_agg,
+        "cluster_pitch": cluster_pitch,
+        "cluster_fam": cluster_fam,
+        "cluster_summary": cluster_summary,
+        "league_stats": league_stats,
+        "years": years_tuple,
+    }
+
+
+@st.cache_data(show_spinner="Downloading Statcast pitch data...", ttl=86400)
+def load_pitcher_data(
+    last_name: str,
+    first_name: str,
+    start_dt: str,
+    end_dt: str,
+    known_id: int | None = None,
+) -> pd.DataFrame:
+    if known_id is not None:
+        mlbam_id = int(known_id)
+    else:
+        lookup = playerid_lookup(last_name.strip().lower(), first_name.strip().lower())
+        if lookup.empty:
+            return pd.DataFrame()
+        mlbam_id = int(
+            lookup.sort_values("mlb_played_last", ascending=False, na_position="last")
+            .iloc[0]["key_mlbam"]
+        )
+
     df = statcast_pitcher(start_dt, end_dt, player_id=mlbam_id)
     if df.empty:
         return df
 
     df = df.sort_values(["game_date", "game_pk", "at_bat_number", "pitch_number"]).copy()
-    df["pitch_name"] = df["pitch_name"].fillna("Unknown")
+    df["pitch_name"] = df["pitch_name"].fillna("Unknown").apply(canonical_pitch_name)
+
+    for col in ("balls", "strikes", "outs_when_up", "plate_x", "plate_z", "sz_top", "sz_bot", "batter"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    if "delta_run_exp" in df.columns:
+        df["delta_run_exp"] = pd.to_numeric(df["delta_run_exp"], errors="coerce")
+    else:
+        df["delta_run_exp"] = np.nan
+
+    # Positive pitcher_rv = runs SAVED by pitcher; negative = runs allowed
+    df["pitcher_rv"] = -df["delta_run_exp"]
 
     # Opponent team (Top = away bats, Bot = home bats)
     df["opp_team"] = np.where(df["inning_topbot"] == "Top", df["away_team"], df["home_team"])
+
+    # Clean count string (e.g., "1-2")
+    valid_cnt = df["balls"].notna() & df["strikes"].notna()
+    df["count_str"] = ""
+    df.loc[valid_cnt, "count_str"] = (
+        df.loc[valid_cnt, "balls"].astype(int).astype(str)
+        + "-"
+        + df.loc[valid_cnt, "strikes"].astype(int).astype(str)
+    )
+    df["count_grp"] = [
+        count_group(int(b), int(s)) if pd.notna(b) and pd.notna(s) else "Other"
+        for b, s in zip(df["balls"], df["strikes"])
+    ]
 
     # Times Through the Order (1st, 2nd, 3rd+)
     pa_order = (
@@ -81,7 +648,7 @@ def load_pitcher_data(last_name: str, first_name: str, start_dt: str, end_dt: st
         how="left",
     )
 
-    # Pitch height relative to batter's strike zone
+    # Pitch height & batter-relative quadrant (catcher's view: -x = RHB box, +x = LHB box)
     sz_top = df["sz_top"].fillna(3.5)
     sz_bot = df["sz_bot"].fillna(1.5)
     zone_h = (sz_top - sz_bot).clip(lower=1.0)
@@ -90,7 +657,35 @@ def load_pitcher_data(last_name: str, first_name: str, start_dt: str, end_dt: st
         ["Up / Elevated", "Down / Low"],
         default="Middle",
     )
+    short_h = np.select(
+        [df["plate_z"] >= (sz_top - zone_h / 3), df["plate_z"] <= (sz_bot + zone_h / 3)],
+        ["Up", "Down"],
+        default="Mid",
+    )
+    inside_sign = np.where(df["stand"] == "L", -1.0, 1.0)
+    adj_x = df["plate_x"] * inside_sign
+    horiz = np.select(
+        [adj_x <= -0.28, adj_x >= 0.28],
+        ["In", "Away"],
+        default="Mid",
+    )
+    df["target_quad"] = [
+        "Middle / Heart" if (h == "Mid" and x == "Mid") else f"{h} & {x}"
+        for h, x in zip(short_h, horiz)
+    ]
+    df["in_zone"] = (
+        df["plate_x"].abs().le(0.83)
+        & df["plate_z"].ge(sz_bot)
+        & df["plate_z"].le(sz_top)
+    )
+
+    # Outcome & swing flags
     df["pitch_result"] = df["description"].apply(bucket_result)
+    df["is_swing"] = df["description"].isin(SWING_DESCS)
+    df["is_whiff"] = df["description"].isin(WHIFF_DESCS)
+    df["is_called_strike"] = df["description"].eq("called_strike")
+    df["is_csw"] = df["is_whiff"] | df["is_called_strike"]
+    df["is_pa_end"] = df["events"].isin(PA_EVENTS)
 
     # Previous pitch context within the same at-bat
     ab_grp = df.groupby(["game_pk", "at_bat_number"])
@@ -99,6 +694,252 @@ def load_pitcher_data(last_name: str, first_name: str, start_dt: str, end_dt: st
     df["prev_result"] = ab_grp["pitch_result"].shift(1).fillna("First Pitch of AB")
 
     return df.dropna(subset=["plate_x", "plate_z"]).copy()
+
+
+def summarize_pa_group(pa_df: pd.DataFrame) -> dict:
+    pa = len(pa_df)
+    ev = pa_df["events"]
+    singles = int((ev == "single").sum())
+    doubles = int((ev == "double").sum())
+    triples = int((ev == "triple").sum())
+    hrs = int((ev == "home_run").sum())
+    hits = singles + doubles + triples + hrs
+    tb = singles + 2 * doubles + 3 * triples + 4 * hrs
+
+    bb = int(ev.isin(BB_EVENTS).sum())
+    hbp = int(ev.isin(HBP_EVENTS).sum())
+    ks = int(ev.isin(K_EVENTS).sum())
+    sf = int(ev.isin(SF_EVENTS).sum())
+    sh = int(ev.isin(SH_EVENTS).sum())
+    ci = int(ev.isin(CI_EVENTS).sum())
+    bip_outs = int(ev.isin(BIP_OUT_EVENTS).sum())
+    outs = ks + bip_outs + sf + sh
+
+    ab = pa - bb - hbp - sf - sh - ci
+    obp_denom = ab + bb + hbp + sf
+
+    ba = hits / ab if ab > 0 else np.nan
+    obp = (hits + bb + hbp) / obp_denom if obp_denom > 0 else np.nan
+    slg = tb / ab if ab > 0 else np.nan
+    k_rate = ks / pa if pa > 0 else np.nan
+    bb_rate = bb / pa if pa > 0 else np.nan
+
+    top_pitch = "---"
+    if pa > 0:
+        out_rows = pa_df[ev.isin(K_EVENTS | BIP_OUT_EVENTS | SF_EVENTS | SH_EVENTS)]
+        if not out_rows.empty:
+            vc = out_rows["pitch_name"].value_counts()
+            top_pitch = f"{vc.index[0]} ({vc.iloc[0]} outs)"
+
+    return {
+        "PA": pa,
+        "AB": ab,
+        "Hits": hits,
+        "Outs": outs,
+        "K": ks,
+        "BIP_Outs": bip_outs + sf + sh,
+        "BB": bb,
+        "HBP": hbp,
+        "HR": hrs,
+        "BA": ba,
+        "OBP": obp,
+        "SLG": slg,
+        "K%": k_rate,
+        "BB%": bb_rate,
+        "Top Put-Away Pitch": top_pitch,
+    }
+
+
+def compute_optimal_pitch_call_v2(
+    df: pd.DataFrame,
+    batter_hand: str,
+    balls: int,
+    strikes: int,
+    runners: str,
+    matchup_mode: str,
+    selected_batter_row: pd.Series | None,
+    selected_archetype: str | None,
+    statcast_bundle: dict | None,
+) -> pd.DataFrame:
+    p_counts = df["pitch_name"].value_counts()
+    arsenal = p_counts[p_counts >= 20].index.tolist()
+    if not arsenal:
+        arsenal = p_counts.index.tolist()
+
+    hand_df = df if batter_hand == "All" else df[df["stand"] == batter_hand]
+    if hand_df.empty:
+        hand_df = df
+
+    grp_label = count_group(balls, strikes)
+    grp_df = hand_df[hand_df["count_grp"] == grp_label]
+    exact_df = hand_df[(hand_df["balls"] == balls) & (hand_df["strikes"] == strikes)]
+    exact_df = apply_base_filter(exact_df, runners)
+    exact_total = len(exact_df)
+
+    # Determine hitter discipline z-scores from real Statcast data
+    chase_z = 0.0
+    whiff_z = 0.0
+    if statcast_bundle is not None:
+        ls = statcast_bundle["league_stats"]
+        if matchup_mode == "Specific MLB Hitter" and selected_batter_row is not None:
+            b_chase = selected_batter_row.get("oz_swing_percent", np.nan)
+            b_whiff = selected_batter_row.get("whiff_percent", np.nan)
+            if pd.notna(b_chase):
+                chase_z = float(np.clip((b_chase - ls["chase_mean"]) / ls["chase_std"], -2.5, 2.5))
+            if pd.notna(b_whiff):
+                whiff_z = float(np.clip((b_whiff - ls["whiff_mean"]) / ls["whiff_std"], -2.5, 2.5))
+        elif matchup_mode == "Statcast Archetype (K-Means)" and selected_archetype and selected_archetype != "League Average / Neutral":
+            cs = statcast_bundle["cluster_summary"]
+            row_c = cs[cs["Archetype"] == selected_archetype]
+            if not row_c.empty:
+                c_chase = row_c.iloc[0]["Chase%"]
+                c_whiff = row_c.iloc[0]["Whiff%"]
+                if pd.notna(c_chase):
+                    chase_z = float(np.clip((c_chase - ls["chase_mean"]) / ls["chase_std"], -2.5, 2.5))
+                if pd.notna(c_whiff):
+                    whiff_z = float(np.clip((c_whiff - ls["whiff_mean"]) / ls["whiff_std"], -2.5, 2.5))
+
+    rows = []
+    for p in arsenal:
+        p_all = hand_df[hand_df["pitch_name"] == p]
+        p_grp = grp_df[grp_df["pitch_name"] == p]
+        p_ex = exact_df[exact_df["pitch_name"] == p]
+
+        n_all = int(p_all["pitcher_rv"].notna().sum())
+        n_grp = int(p_grp["pitcher_rv"].notna().sum())
+        n_ex = int(p_ex["pitcher_rv"].notna().sum())
+
+        rv_all = float(p_all["pitcher_rv"].mean() * 100) if n_all > 0 else 0.0
+        rv_grp = float(p_grp["pitcher_rv"].mean() * 100) if n_grp > 0 else rv_all
+        rv_ex = float(p_ex["pitcher_rv"].mean() * 100) if n_ex > 0 else rv_grp
+
+        # Empirical Bayes shrinkage for pitcher baseline
+        shrunk_grp = (n_grp * rv_grp + 15.0 * rv_all) / (n_grp + 15.0) if (n_grp + 15.0) > 0 else rv_all
+        pitcher_rv100 = (n_ex * rv_ex + 18.0 * shrunk_grp) / (n_ex + 18.0) if (n_ex + 18.0) > 0 else shrunk_grp
+
+        metric_src = p_ex if len(p_ex) >= 10 else (p_grp if len(p_grp) >= 10 else p_all)
+        csw = float(metric_src["is_csw"].mean()) if len(metric_src) > 0 else 0.0
+        swings = int(metric_src["is_swing"].sum())
+        whiffs = int(metric_src["is_whiff"].sum())
+        pitcher_whiff = (whiffs / swings) if swings > 0 else 0.0
+        zone_rate = float(metric_src["in_zone"].mean()) if len(metric_src) > 0 else 0.5
+
+        pa_src = p_ex[p_ex["is_pa_end"]]
+        if len(pa_src) < 5:
+            pa_src = p_grp[p_grp["is_pa_end"]]
+        pa_stats = summarize_pa_group(pa_src) if len(pa_src) > 0 else {"BA": np.nan}
+
+        # --- Real Statcast Batter Matchup Lookup ---
+        fam = pitch_family(p)
+        hitter_raw_rv100 = np.nan
+        hitter_pitch_n = 0
+        hitter_pitch_whiff = np.nan
+        shrunk_hitter_rv100 = 0.0
+
+        if statcast_bundle is not None:
+            if matchup_mode == "Specific MLB Hitter" and selected_batter_row is not None:
+                pid = int(selected_batter_row["player_id"])
+                b_fam = statcast_bundle["fam_agg"]
+                f_row = b_fam[(b_fam["player_id"] == pid) & (b_fam["pitch_family"] == fam)]
+                fam_rv = float(f_row.iloc[0]["batter_rv100"]) if not f_row.empty else 0.0
+                fam_n = float(f_row.iloc[0]["pitches"]) if not f_row.empty else 0.0
+                # Shrink family RV toward league average 0.0
+                shrunk_fam_rv = (fam_n * fam_rv) / (fam_n + 220.0) if fam_n > 0 else 0.0
+
+                b_ars = statcast_bundle["ars_agg"]
+                p_row = b_ars[(b_ars["player_id"] == pid) & (b_ars["pitch_name"] == p)]
+                if not p_row.empty:
+                    hitter_raw_rv100 = float(p_row.iloc[0]["batter_rv100"])
+                    hitter_pitch_n = int(p_row.iloc[0]["pitches"])
+                    hitter_pitch_whiff = float(p_row.iloc[0]["whiff_percent"]) if pd.notna(p_row.iloc[0]["whiff_percent"]) else np.nan
+                    # Shrink exact pitch RV toward hitter's pitch-family RV
+                    shrunk_hitter_rv100 = (hitter_pitch_n * hitter_raw_rv100 + 140.0 * shrunk_fam_rv) / (hitter_pitch_n + 140.0)
+                else:
+                    shrunk_hitter_rv100 = shrunk_fam_rv
+                    if not f_row.empty and pd.notna(f_row.iloc[0]["whiff_percent"]):
+                        hitter_pitch_whiff = float(f_row.iloc[0]["whiff_percent"])
+
+            elif matchup_mode == "Statcast Archetype (K-Means)" and selected_archetype and selected_archetype != "League Average / Neutral":
+                c_fam = statcast_bundle["cluster_fam"]
+                f_row = c_fam[(c_fam["archetype"] == selected_archetype) & (c_fam["pitch_family"] == fam)]
+                fam_rv = float(f_row.iloc[0]["batter_rv100"]) if not f_row.empty else 0.0
+
+                c_ars = statcast_bundle["cluster_pitch"]
+                p_row = c_ars[(c_ars["archetype"] == selected_archetype) & (c_ars["pitch_name"] == p)]
+                if not p_row.empty:
+                    hitter_raw_rv100 = float(p_row.iloc[0]["batter_rv100"])
+                    hitter_pitch_n = int(p_row.iloc[0]["pitches"])
+                    hitter_pitch_whiff = float(p_row.iloc[0]["whiff_percent"]) if pd.notna(p_row.iloc[0]["whiff_percent"]) else np.nan
+                    shrunk_hitter_rv100 = (hitter_pitch_n * hitter_raw_rv100 + 600.0 * fam_rv) / (hitter_pitch_n + 600.0)
+                else:
+                    shrunk_hitter_rv100 = fam_rv
+
+        # Pitcher advantage = - (batter RV/100), weighted conservatively at 0.70 so pitcher command stays primary
+        pitch_matchup_edge = -shrunk_hitter_rv100 * 0.70
+
+        # Data-driven plate-discipline count modifier (small, bounded by real z-scores)
+        disc_mod = 0.0
+        if strikes == 2:
+            # Two strikes: reward high-whiff/expand-zone pitches against high-chase/high-whiff profiles
+            disc_mod += 0.35 * chase_z * (1.0 if fam in ("Breaking", "Offspeed") else -0.3)
+            disc_mod += 0.35 * whiff_z * ((pitcher_whiff - 0.25) / 0.15)
+        elif balls >= 2 and balls > strikes:
+            # Behind in count: penalize low-zone chase pitches against disciplined hitters (negative chase_z)
+            if zone_rate < 0.44:
+                disc_mod += 0.45 * chase_z
+            else:
+                disc_mod -= 0.20 * chase_z
+
+        disc_mod = float(np.clip(disc_mod, -0.85, 0.85))
+        total_matchup_adj = pitch_matchup_edge + disc_mod
+        final_score = pitcher_rv100 + total_matchup_adj
+
+        actual_usage = (len(p_ex) / exact_total * 100.0) if exact_total > 0 else (len(p_all) / len(hand_df) * 100.0)
+
+        # Best target quadrant where this pitch saves runs / gets strikes
+        quad_src = p_grp if len(p_grp) >= 12 else p_all
+        best_quad = "N/A"
+        if not quad_src.empty:
+            q_stats = (
+                quad_src.groupby("target_quad", observed=True)
+                .agg(n=("pitcher_rv", "size"), rv=("pitcher_rv", "mean"), csw=("is_csw", "mean"))
+                .reset_index()
+            )
+            q_valid = q_stats[q_stats["n"] >= max(3, int(len(quad_src) * 0.08))]
+            if q_valid.empty:
+                q_valid = q_stats
+            q_valid = q_valid.sort_values(["rv", "csw"], ascending=False)
+            best_quad = str(q_valid.iloc[0]["target_quad"])
+
+        rows.append({
+            "Pitch": p,
+            "Family": fam,
+            "Pitcher RV/100": pitcher_rv100,
+            "Hitter Raw RV/100": hitter_raw_rv100,
+            "Hitter Pitches": hitter_pitch_n,
+            "Hitter Whiff%": hitter_pitch_whiff,
+            "Matchup Edge": total_matchup_adj,
+            "Final Score": final_score,
+            "Actual Usage %": actual_usage,
+            "Spot Pitches": len(p_ex),
+            "CSW%": csw,
+            "Pitcher Whiff%": pitcher_whiff,
+            "Ending BA": pa_stats["BA"],
+            "Best Target": best_quad,
+        })
+
+    res = pd.DataFrame(rows)
+    if res.empty:
+        return res
+
+    # Anti-predictability optimal mix via temperature-scaled softmax
+    scores = res["Final Score"].values
+    temp = 1.80
+    shifted = (scores - np.max(scores)) / temp
+    weights = np.exp(shifted)
+    res["Optimal Mix %"] = (weights / weights.sum()) * 100.0
+    res["Gap (Opt - Act)"] = res["Optimal Mix %"] - res["Actual Usage %"]
+    return res.sort_values("Optimal Mix %", ascending=False).reset_index(drop=True)
 
 
 @st.cache_resource(show_spinner="Training next-pitch prediction model...")
@@ -171,17 +1012,20 @@ def train_pitch_model(cache_key: str, df: pd.DataFrame):
 
 # --- Header & Built-In Instructions ---
 st.title("⚾ Pitch Read & Sequencing Lab")
-st.caption("Explore real Statcast pitch sequencing, location heatmaps, and test your pitch reads against a live prediction model.")
+st.caption("Live Statcast pitch sequencing, count-by-count terminal outcomes, real MLB hitter matchup recommendations, and Coach vs. Model reads.")
 
 with st.expander("📖 How to Use This Tool (Quick Guide)", expanded=False):
     st.markdown(
         """
-        **1. Pick a Pitcher (Left Sidebar):** Choose from the preset list or pick **Look Up Any MLB Pitcher...** to type any active pitcher's name. If sample sizes get small, switch **Data Window** to 2 or 3 seasons.
+        **1. Pick a Pitcher (Left Sidebar):** Choose a preset starter or select **Look Up Any MLB Pitcher...** to type any active pitcher's name. Switch **Data Window** to 2–3 Seasons for deeper sample sizes.
 
-        **2. Tab 1 — Sequencing & Tendency Lab:** Dial in the count, batter handedness, runners, times through the order (TTO), or the **previous pitch & height** (e.g., *1-2 count right after an Elevated 4-Seam Fastball*). Charts update automatically.
-        * *Reading the Location Map:* Plotted from the **catcher's view** — the left side is the right-handed batter's box (RHB) and the right side is the left-handed batter's box (LHB). Darker red means higher pitch concentration.
+        **2. Tab 1 — Sequencing Lab:** See what a pitcher *actually throws* in any count, base state, or right after a specific previous pitch & height. Heatmaps are plotted from the **catcher's view** (left = RHB box, right = LHB box).
 
-        **3. Tab 2 — Call the Pitch (Coach vs. Model):** Set up any game situation, pick the pitch *you* would call, and click **Reveal Model Prediction** to compare your read against what the AI model expects.
+        **3. Tab 2 — Count Outcomes (BA / Outs):** See the exact Batting Average, OBP, SLG, Hits, Outs, Strikeouts, Walks, and HBP on **every count where the at-bat ended** (`0-0` through `3-2`), plus a pitch-type drill-down for any count.
+
+        **4. Tab 3 — Optimal Pitch Call (v2 Statcast Matchup):** Prescriptive pitch recommender powered by **real MLB Statcast batter profiles**. Either **pick a specific MLB hitter** (e.g., *Aaron Judge*, *Yordan Alvarez*, *Luis Arraez*) or choose one of **5 data-driven K-Means hitter archetypes** to blend the pitcher's strengths against that hitter's actual pitch-type vulnerabilities.
+
+        **5. Tab 4 — Coach vs. Model:** Dial in a situation, lock in what pitch you think he *will* throw, and compare your read against the LightGBM tendency model.
         """
     )
 
@@ -193,18 +1037,19 @@ with st.sidebar:
     if PRESET_PITCHERS[pitcher_choice] is None:
         first_name = st.text_input("First Name", value="tarik")
         last_name = st.text_input("Last Name", value="skubal")
+        known_id = None
         pitcher_label = f"{first_name.strip().title()} {last_name.strip().title()}"
     else:
-        last_name, first_name = PRESET_PITCHERS[pitcher_choice]
+        last_name, first_name, known_id = PRESET_PITCHERS[pitcher_choice]
         pitcher_label = pitcher_choice
 
     season_label = st.selectbox("Data Window", list(SEASON_RANGES.keys()), index=0)
-    start_dt, end_dt = SEASON_RANGES[season_label]
+    start_dt, end_dt, years_list = SEASON_RANGES[season_label]
 
     st.divider()
-    st.caption("Tip: First load for a new pitcher takes ~10–15 seconds. After that, all filters update instantly.")
+    st.caption("Tip: Switch to 2–3 Seasons for deeper sample sizes on both rare ending counts and hitter pitch-type splits.")
 
-df = load_pitcher_data(last_name, first_name, start_dt, end_dt)
+df = load_pitcher_data(last_name, first_name, start_dt, end_dt, known_id=known_id)
 
 if df.empty:
     st.warning(
@@ -216,7 +1061,12 @@ if df.empty:
 pitch_list = sorted(df["pitch_name"].unique().tolist())
 opp_list = ["All"] + sorted(df["opp_team"].dropna().unique().tolist())
 
-tab1, tab2 = st.tabs(["📊 Sequencing & Tendency Lab", "🎯 Call the Pitch (Coach vs. Model)"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "📊 Sequencing Lab",
+    "📋 Count Outcomes (BA / Outs)",
+    "🧠 Optimal Pitch Call (v2 Matchup)",
+    "🎯 Coach vs. Model",
+])
 
 # =========================================================
 # TAB 1: SEQUENCING & TENDENCY LAB
@@ -251,7 +1101,6 @@ with tab1:
     )
     opp_team = r2c4.selectbox("Opponent Team", opp_list, key="t1_opp")
 
-    # Apply filters
     sub = df.copy()
     if batter_hand != "All":
         sub = sub[sub["stand"] == batter_hand]
@@ -261,12 +1110,7 @@ with tab1:
         sub = sub[sub["strikes"] == int(strikes)]
     if outs != "Any":
         sub = sub[sub["outs_when_up"] == int(outs)]
-    if runners == "Bases Empty":
-        sub = sub[sub["on_1b"].isna() & sub["on_2b"].isna() & sub["on_3b"].isna()]
-    elif runners == "Runners On":
-        sub = sub[sub["on_1b"].notna() | sub["on_2b"].notna() | sub["on_3b"].notna()]
-    elif runners == "RISP (2nd/3rd)":
-        sub = sub[sub["on_2b"].notna() | sub["on_3b"].notna()]
+    sub = apply_base_filter(sub, runners)
     if tto != "Any":
         sub = sub[sub["tto"] == tto]
     if opp_team != "All":
@@ -286,12 +1130,8 @@ with tab1:
             st.warning(f"Small sample size ({n} pitches). Consider loosening one filter or switching to 2–3 Seasons in the sidebar.")
 
         mix = sub["pitch_name"].value_counts(normalize=True).mul(100).round(1)
-        swings = sub["description"].isin(
-            ["swinging_strike", "swinging_strike_blocked", "foul", "foul_tip", "hit_into_play", "foul_bunt", "missed_bunt"]
-        ).sum()
-        whiffs = sub["description"].isin(
-            ["swinging_strike", "swinging_strike_blocked", "foul_tip", "missed_bunt"]
-        ).sum()
+        swings = int(sub["is_swing"].sum())
+        whiffs = int(sub["is_whiff"].sum())
         whiff_str = f"{(whiffs / swings * 100):.1f}%" if swings > 0 else "N/A"
 
         m1, m2, m3 = st.columns(3)
@@ -348,11 +1188,467 @@ with tab1:
             plt.close(fig2)
 
 # =========================================================
-# TAB 2: CALL THE PITCH (COACH VS. MODEL)
+# TAB 2: COUNT-BY-COUNT TERMINAL OUTCOMES MATRIX
 # =========================================================
 with tab2:
-    st.subheader(f"Coach vs. Model — {pitcher_label}")
-    st.write("Set up a situation, lock in what pitch you'd expect or call, then hit **Reveal Model Prediction**.")
+    st.subheader(f"{pitcher_label} — Batting Average & Terminal Outcomes by Ending Count")
+    st.caption("Every plate appearance that ended (Out, Hit, Strikeout, Walk, or HBP) grouped by the exact count on the final pitch.")
+
+    c2_1, c2_2, c2_3, c2_4 = st.columns(4)
+    co_hand = c2_1.selectbox("Batter Hand", ["All", "R", "L"], key="co_hand")
+    co_bases = c2_2.selectbox("Base State", ["Any", "Bases Empty", "Runners On", "RISP (2nd/3rd)"], key="co_bases")
+    co_pitch = c2_3.selectbox("Ending Pitch Type", ["All"] + pitch_list, key="co_pitch")
+    co_tto = c2_4.selectbox("Times Thru Order", ["Any", "1st", "2nd", "3rd+"], key="co_tto")
+
+    pa_sub = df[df["is_pa_end"]].copy()
+    if co_hand != "All":
+        pa_sub = pa_sub[pa_sub["stand"] == co_hand]
+    pa_sub = apply_base_filter(pa_sub, co_bases)
+    if co_pitch != "All":
+        pa_sub = pa_sub[pa_sub["pitch_name"] == co_pitch]
+    if co_tto != "Any":
+        pa_sub = pa_sub[pa_sub["tto"] == co_tto]
+
+    if pa_sub.empty:
+        st.info("No completed plate appearances matched those filters. Loosen one filter or widen the Data Window.")
+    else:
+        overall = summarize_pa_group(pa_sub)
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Completed PAs", f"{overall['PA']:,}")
+        k2.metric("Overall BA", fmt_avg(overall["BA"]))
+        k3.metric("Overall OBP", fmt_avg(overall["OBP"]))
+        k4.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]))
+        bb_hbp_rate = (overall["BB"] + overall["HBP"]) / overall["PA"] if overall["PA"] > 0 else np.nan
+        k5.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate))
+
+        count_rows = []
+        for cnt in ALL_COUNTS:
+            c_df = pa_sub[pa_sub["count_str"] == cnt]
+            stats = summarize_pa_group(c_df)
+            stats["Count"] = cnt
+            count_rows.append(stats)
+
+        overall_row = overall.copy()
+        overall_row["Count"] = "ALL COUNTS"
+        count_df_raw = pd.DataFrame(count_rows)
+        display_df = pd.DataFrame(count_rows + [overall_row])
+
+        display_table = pd.DataFrame({
+            "Count": display_df["Count"],
+            "PA": display_df["PA"],
+            "AB": display_df["AB"],
+            "Hits": display_df["Hits"],
+            "Outs": display_df["Outs"],
+            "K": display_df["K"],
+            "BB": display_df["BB"],
+            "HBP": display_df["HBP"],
+            "HR": display_df["HR"],
+            "BA": display_df["BA"].apply(fmt_avg),
+            "OBP": display_df["OBP"].apply(fmt_avg),
+            "SLG": display_df["SLG"].apply(fmt_avg),
+            "K%": display_df["K%"].apply(fmt_pct),
+            "BB%": display_df["BB%"].apply(fmt_pct),
+            "Top Put-Away Pitch": display_df["Top Put-Away Pitch"],
+        })
+
+        st.dataframe(display_table, width="stretch", hide_index=True, height=495)
+
+        ch_left, ch_right = st.columns(2)
+        with ch_left:
+            ba_plot = count_df_raw.copy()
+            ba_vals = ba_plot["BA"].fillna(0.0).values
+            fig_ba, ax_ba = plt.subplots(figsize=(6.8, 4.6))
+            colors = [
+                "#2ca02c" if (pd.notna(v) and v <= 0.200)
+                else ("#d62728" if (pd.notna(v) and v >= 0.300) else "#4c78a8")
+                for v in ba_plot["BA"]
+            ]
+            bars = ax_ba.bar(ba_plot["Count"], ba_vals, color=colors, edgecolor="white")
+            if pd.notna(overall["BA"]):
+                ax_ba.axhline(
+                    overall["BA"],
+                    color="black",
+                    linestyle="--",
+                    linewidth=1.3,
+                    label=f"Overall BA ({fmt_avg(overall['BA'])})",
+                )
+                ax_ba.legend(loc="upper right", fontsize=8)
+            for bar, ab_n, raw_ba in zip(bars, ba_plot["AB"], ba_plot["BA"]):
+                label_txt = f"{fmt_avg(raw_ba)}\n(n={ab_n})" if ab_n > 0 else "n=0"
+                y_pos = bar.get_height() + 0.015
+                ax_ba.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    y_pos,
+                    label_txt,
+                    ha="center",
+                    va="bottom",
+                    fontsize=7.5,
+                    fontweight="bold",
+                )
+            ax_ba.set_ylim(0, max(0.55, float(np.nanmax(ba_vals)) + 0.14))
+            ax_ba.set_title("Batting Average on Ending Count (Green ≤ .200 | Red ≥ .300)")
+            ax_ba.set_ylabel("Batting Average (BA)")
+            ax_ba.set_xlabel("Count When Plate Appearance Ended")
+            plt.tight_layout()
+            st.pyplot(fig_ba)
+            plt.close(fig_ba)
+
+        with ch_right:
+            mix_plot = count_df_raw[count_df_raw["PA"] > 0].copy()
+            if not mix_plot.empty:
+                pa_tot = mix_plot["PA"].values.astype(float)
+                k_pct = mix_plot["K"].values / pa_tot * 100
+                bip_out_pct = mix_plot["BIP_Outs"].values / pa_tot * 100
+                hit_pct = mix_plot["Hits"].values / pa_tot * 100
+                free_pct = (mix_plot["BB"].values + mix_plot["HBP"].values) / pa_tot * 100
+
+                fig_mix, ax_mix = plt.subplots(figsize=(6.8, 4.6))
+                x_lbls = mix_plot["Count"].values
+                ax_mix.bar(x_lbls, k_pct, label="Strikeout (K)", color="#1f77b4")
+                ax_mix.bar(x_lbls, bip_out_pct, bottom=k_pct, label="Out in Play", color="#7ec8e3")
+                ax_mix.bar(x_lbls, hit_pct, bottom=k_pct + bip_out_pct, label="Hit", color="#d62728")
+                ax_mix.bar(
+                    x_lbls,
+                    free_pct,
+                    bottom=k_pct + bip_out_pct + hit_pct,
+                    label="Walk / HBP",
+                    color="#ff9800",
+                )
+                ax_mix.set_ylim(0, 108)
+                ax_mix.set_ylabel("Share of Ended PAs (%)")
+                ax_mix.set_xlabel("Count When Plate Appearance Ended")
+                ax_mix.set_title("Terminal Outcome Breakdown by Ending Count")
+                ax_mix.legend(loc="upper center", bbox_to_anchor=(0.5, 1.02), ncol=4, fontsize=7.5, frameon=False)
+                plt.tight_layout()
+                st.pyplot(fig_mix)
+                plt.close(fig_mix)
+
+        st.divider()
+        st.markdown("**Drill Down Into Any Single Ending Count (By Pitch Type)**")
+        drill_count = st.selectbox("Inspect Ending Count:", ALL_COUNTS, index=ALL_COUNTS.index("1-2"), key="co_drill")
+        drill_all = df[df["count_str"] == drill_count].copy()
+        if co_hand != "All":
+            drill_all = drill_all[drill_all["stand"] == co_hand]
+        drill_all = apply_base_filter(drill_all, co_bases)
+        if co_tto != "Any":
+            drill_all = drill_all[drill_all["tto"] == co_tto]
+
+        drill_pa = drill_all[drill_all["is_pa_end"]]
+        if drill_pa.empty:
+            st.info(f"No completed plate appearances on a **{drill_count}** count with current filters.")
+        else:
+            p_rows = []
+            for p_name, grp in drill_all.groupby("pitch_name"):
+                p_pa = grp[grp["is_pa_end"]]
+                if len(p_pa) == 0:
+                    continue
+                st_p = summarize_pa_group(p_pa)
+                sw = int(grp["is_swing"].sum())
+                wh = int(grp["is_whiff"].sum())
+                rv100 = float(grp["pitcher_rv"].mean() * 100) if grp["pitcher_rv"].notna().any() else np.nan
+                p_rows.append({
+                    "Pitch Type": p_name,
+                    "Total Pitches": len(grp),
+                    "Ended PAs": st_p["PA"],
+                    "Hits": st_p["Hits"],
+                    "Outs": st_p["Outs"],
+                    "K": st_p["K"],
+                    "BB+HBP": st_p["BB"] + st_p["HBP"],
+                    "BA": fmt_avg(st_p["BA"]),
+                    "OBP": fmt_avg(st_p["OBP"]),
+                    "Whiff%": f"{(wh / sw * 100):.1f}%" if sw > 0 else "---",
+                    "Runs Saved / 100": f"{rv100:+.2f}" if pd.notna(rv100) else "---",
+                })
+            if p_rows:
+                drill_tbl = pd.DataFrame(p_rows).sort_values("Ended PAs", ascending=False)
+                st.dataframe(drill_tbl, width="stretch", hide_index=True)
+
+# =========================================================
+# TAB 3: V2 OPTIMAL PITCH CALL (REAL MLB STATCAST MATCHUPS)
+# =========================================================
+with tab3:
+    st.subheader(f"Optimal Pitch Call (v2 Real Statcast Matchup) — {pitcher_label}")
+    st.caption(
+        "Blends the pitcher's Empirical Bayes-shrunk Runs Saved / 100 pitches with live Baseball Savant "
+        "batter pitch-type performance and K-Means plate-discipline archetypes."
+    )
+
+    statcast_bundle = load_statcast_batter_profiles(tuple(years_list))
+
+    if statcast_bundle is None:
+        st.warning("Could not fetch live Baseball Savant batter leaderboards right now. Falling back to pitcher-only baseline.")
+        matchup_mode = "Pitcher Baseline Only"
+        selected_batter_row = None
+        selected_archetype = "League Average / Neutral"
+    else:
+        batters_df = statcast_bundle["batters"]
+        cs_df = statcast_bundle["cluster_summary"]
+
+        m_col1, m_col2 = st.columns([1.3, 2.2])
+        matchup_mode = m_col1.radio(
+            "Matchup Mode",
+            ["Specific MLB Hitter", "Statcast Archetype (K-Means)"],
+            horizontal=True,
+            key="opt_mode",
+        )
+
+        selected_batter_row = None
+        selected_archetype = None
+
+        if matchup_mode == "Specific MLB Hitter":
+            batter_names = batters_df["batter_name"].tolist()
+            # Prefer a recognizable AL West / star hitter as initial default if present
+            default_idx = 0
+            for candidate in ("Yordan Alvarez", "Aaron Judge", "Shohei Ohtani", "Bobby Witt Jr.", "Corey Seager", "Jose Altuve"):
+                if candidate in batter_names:
+                    default_idx = batter_names.index(candidate)
+                    break
+            chosen_batter = m_col2.selectbox(
+                f"Pick Any MLB Hitter ({len(batter_names)} Statcast profiles — type to search):",
+                batter_names,
+                index=default_idx,
+                key="opt_batter_select",
+            )
+            selected_batter_row = batters_df[batters_df["batter_name"] == chosen_batter].iloc[0]
+
+            # Check actual head-to-head BvP sample inside pitcher's loaded data
+            b_id = int(selected_batter_row["player_id"])
+            bvp_df = df[df["batter"] == b_id]
+            bvp_note = ""
+            if not bvp_df.empty:
+                bvp_pa = summarize_pa_group(bvp_df[bvp_df["is_pa_end"]])
+                bvp_note = (
+                    f" • **Direct H2H in {season_label}:** {len(bvp_df)} pitches "
+                    f"({bvp_pa['Hits']}-for-{bvp_pa['AB']}, {bvp_pa['K']} K, {bvp_pa['BB']} BB)"
+                )
+
+            st.info(
+                f"**{chosen_batter}** — Data-Driven Archetype: **{selected_batter_row['archetype']}** "
+                f"({int(selected_batter_row['pa']):,} PA){bvp_note}"
+            )
+
+            sc1, sc2, sc3, sc4, sc5, sc6, sc7 = st.columns(7)
+            sc1.metric("xwOBA", fmt_avg(selected_batter_row["xwoba"]))
+            sc2.metric("Chase%", fmt_pct_already100(selected_batter_row["oz_swing_percent"]))
+            sc3.metric("Whiff%", fmt_pct_already100(selected_batter_row["whiff_percent"]))
+            sc4.metric("BB%", fmt_pct_already100(selected_batter_row["bb_percent"]))
+            sc5.metric("vs Fastball", f"{selected_batter_row['fb_rv100']:+.1f}", help="Batter Run Value / 100 pitches (+ = crushes, - = struggles)")
+            sc6.metric("vs Breaking", f"{selected_batter_row['brk_rv100']:+.1f}", help="Batter Run Value / 100 pitches (+ = crushes, - = struggles)")
+            sc7.metric("vs Offspeed", f"{selected_batter_row['off_rv100']:+.1f}", help="Batter Run Value / 100 pitches (+ = crushes, - = struggles)")
+
+        else:
+            arch_options = cs_df["Archetype"].tolist() + ["League Average / Neutral"]
+            selected_archetype = m_col2.selectbox(
+                "Choose Data-Driven MLB Hitter Archetype (K-Means Cluster):",
+                arch_options,
+                index=0,
+                key="opt_arch_select",
+            )
+            if selected_archetype != "League Average / Neutral":
+                arow = cs_df[cs_df["Archetype"] == selected_archetype].iloc[0]
+                st.info(
+                    f"**{selected_archetype}** ({int(arow['Hitters'])} MLB hitters) — "
+                    f"Examples: *{arow['Example MLB Hitters']}*"
+                )
+                sc1, sc2, sc3, sc4, sc5, sc6, sc7 = st.columns(7)
+                sc1.metric("Avg xwOBA", fmt_avg(arow["xwOBA"]))
+                sc2.metric("Avg Chase%", fmt_pct_already100(arow["Chase%"]))
+                sc3.metric("Avg Whiff%", fmt_pct_already100(arow["Whiff%"]))
+                sc4.metric("Avg BB%", fmt_pct_already100(arow["BB%"]))
+                sc5.metric("vs Fastball", f"{arow['vs FB (RV/100)']:+.1f}")
+                sc6.metric("vs Breaking", f"{arow['vs Brk (RV/100)']:+.1f}")
+                sc7.metric("vs Offspeed", f"{arow['vs Off (RV/100)']:+.1f}")
+
+    # Situation controls (auto-detect batter handedness from H2H if available, otherwise selectable)
+    default_hand_idx = 0
+    if matchup_mode == "Specific MLB Hitter" and selected_batter_row is not None:
+        bvp_hand = df[df["batter"] == int(selected_batter_row["player_id"])]["stand"].dropna()
+        if not bvp_hand.empty:
+            top_h = bvp_hand.mode().iloc[0]
+            if top_h == "L":
+                default_hand_idx = 1
+
+    o1, o2, o3, o4 = st.columns(4)
+    opt_hand = o1.selectbox("Batter Hand (Platoon Split)", ["R", "L", "All"], index=default_hand_idx, key="opt_hand")
+    opt_balls = o2.selectbox("Balls", [0, 1, 2, 3], index=1, key="opt_balls")
+    opt_strikes = o3.selectbox("Strikes", [0, 1, 2], index=2, key="opt_strikes")
+    opt_bases = o4.selectbox("Base State", ["Any", "Bases Empty", "Runners On", "RISP (2nd/3rd)"], key="opt_bases")
+
+    opt_df = compute_optimal_pitch_call_v2(
+        df=df,
+        batter_hand=opt_hand,
+        balls=opt_balls,
+        strikes=opt_strikes,
+        runners=opt_bases,
+        matchup_mode=matchup_mode,
+        selected_batter_row=selected_batter_row,
+        selected_archetype=selected_archetype,
+        statcast_bundle=statcast_bundle,
+    )
+
+    if opt_df.empty:
+        st.warning("Not enough pitch data to generate a recommendation for this selection.")
+    else:
+        top = opt_df.iloc[0]
+        second = opt_df.iloc[1] if len(opt_df) > 1 else None
+        target_label = (
+            selected_batter_row["batter_name"]
+            if (matchup_mode == "Specific MLB Hitter" and selected_batter_row is not None)
+            else (selected_archetype or "Neutral")
+        )
+
+        call_str = f"{top['Pitch']} ({top['Optimal Mix %']:.0f}%)"
+        if second is not None:
+            call_str += f"  /  Counter: {second['Pitch']} ({second['Optimal Mix %']:.0f}%)"
+
+        st.success(
+            f"**Recommended Call ({opt_balls}-{opt_strikes} vs {target_label} | {opt_hand}HB Split):**  \n"
+            f"**Primary:** {call_str} — **Best Historical Target:** `{top['Best Target']}`"
+        )
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Recommended Mix (#1)", f"{top['Optimal Mix %']:.1f}%", f"{top['Gap (Opt - Act)']:+.1f}% vs Actual")
+        k2.metric("Pitcher Baseline (RV/100)", f"{top['Pitcher RV/100']:+.2f}")
+        k3.metric("Statcast Matchup Edge", f"{top['Matchup Edge']:+.2f}", help="Positive = batter struggles vs. this pitch; negative = batter hits it well")
+        k4.metric("Best Historical Target", top["Best Target"])
+
+        oc_left, oc_right = st.columns(2)
+        with oc_left:
+            fig_opt, ax_opt = plt.subplots(figsize=(6.8, 4.8))
+            y_pos = np.arange(len(opt_df))
+            bar_h = 0.36
+            ax_opt.barh(
+                y_pos - bar_h / 2,
+                opt_df["Optimal Mix %"],
+                height=bar_h,
+                label="Recommended Optimal Mix (%)",
+                color="#2ca02c",
+            )
+            ax_opt.barh(
+                y_pos + bar_h / 2,
+                opt_df["Actual Usage %"],
+                height=bar_h,
+                label="Actual Historical Usage (%)",
+                color="#7f7f7f",
+                alpha=0.8,
+            )
+            ax_opt.set_yticks(y_pos)
+            ax_opt.set_yticklabels(opt_df["Pitch"])
+            ax_opt.invert_yaxis()
+            ax_opt.set_xlim(0, max(65, float(max(opt_df["Optimal Mix %"].max(), opt_df["Actual Usage %"].max())) + 14))
+            ax_opt.set_xlabel("Share (%)")
+            ax_opt.set_title("Optimal Mix vs. Actual Usage (Green > Gray = Under-Thrown)")
+            for i, (opt_v, act_v) in enumerate(zip(opt_df["Optimal Mix %"], opt_df["Actual Usage %"])):
+                ax_opt.text(opt_v + 1.0, i - bar_h / 2, f"{opt_v:.1f}%", va="center", fontsize=8, fontweight="bold", color="#1b5e20")
+                ax_opt.text(act_v + 1.0, i + bar_h / 2, f"{act_v:.1f}%", va="center", fontsize=8, color="#444444")
+            ax_opt.legend(loc="lower right", fontsize=8)
+            plt.tight_layout()
+            st.pyplot(fig_opt)
+            plt.close(fig_opt)
+
+        with oc_right:
+            top_pitch_name = top["Pitch"]
+            map_src = df[df["pitch_name"] == top_pitch_name].copy()
+            if opt_hand != "All":
+                map_src = map_src[map_src["stand"] == opt_hand]
+            grp_src = map_src[map_src["count_grp"] == count_group(opt_balls, opt_strikes)]
+            if len(grp_src) >= 15:
+                map_src = grp_src
+
+            map_src["Outcome"] = np.select(
+                [
+                    map_src["is_whiff"],
+                    map_src["is_called_strike"],
+                    map_src["events"].isin(HIT_EVENTS),
+                    map_src["events"].isin(BIP_OUT_EVENTS | SF_EVENTS | SH_EVENTS),
+                ],
+                ["Whiff", "Called Strike", "Hit Allowed", "Out in Play"],
+                default="Ball / Foul",
+            )
+
+            fig_t, ax_t = plt.subplots(figsize=(6.5, 5.2))
+            good_pts = map_src[map_src["Outcome"].isin(["Whiff", "Called Strike", "Out in Play"])]
+            if len(good_pts) >= 8:
+                try:
+                    sns.kdeplot(
+                        data=good_pts, x="plate_x", y="plate_z",
+                        fill=True, cmap="Greens", alpha=0.50, levels=6, thresh=0.15, ax=ax_t,
+                    )
+                except Exception:
+                    pass
+
+            palette_map = {
+                "Whiff": "#1b5e20",
+                "Called Strike": "#1f77b4",
+                "Out in Play": "#2ca02c",
+                "Ball / Foul": "#bbbbbb",
+                "Hit Allowed": "#d62728",
+            }
+            sns.scatterplot(
+                data=map_src,
+                x="plate_x",
+                y="plate_z",
+                hue="Outcome",
+                palette=palette_map,
+                s=52,
+                alpha=0.82,
+                edgecolor="white",
+                linewidth=0.5,
+                ax=ax_t,
+            )
+            sz_bot = map_src["sz_bot"].median() if map_src["sz_bot"].notna().any() else 1.5
+            sz_top = map_src["sz_top"].median() if map_src["sz_top"].notna().any() else 3.5
+            ax_t.add_patch(
+                patches.Rectangle((-0.83, sz_bot), 1.66, sz_top - sz_bot, fill=False, edgecolor="black", linewidth=2)
+            )
+            ax_t.set_xlim(-2.2, 2.2)
+            ax_t.set_ylim(0.5, 4.5)
+            ax_t.set_aspect("equal")
+            ax_t.set_title(f"#1 Call Location Map: {top_pitch_name} (n={len(map_src)})\nGreen Heat = Whiffs, Called Strikes & Outs")
+            ax_t.set_xlabel("Horizontal Position (ft)  [← RHB Box | LHB Box →]")
+            ax_t.set_ylabel("Height from Ground (ft)")
+            ax_t.legend(loc="upper right", fontsize=8, framealpha=0.9)
+            plt.tight_layout()
+            st.pyplot(fig_t)
+            plt.close(fig_t)
+
+        st.markdown("**Full Matchup Breakdown (Pitcher Baseline + Real Statcast Hitter Vulnerability)**")
+        opt_table = pd.DataFrame({
+            "Pitch": opt_df["Pitch"],
+            "Optimal Mix %": opt_df["Optimal Mix %"].map(lambda x: f"{x:.1f}%"),
+            "Actual Usage %": opt_df["Actual Usage %"].map(lambda x: f"{x:.1f}%"),
+            "Gap": opt_df["Gap (Opt - Act)"].map(lambda x: f"{x:+.1f}%"),
+            "Pitcher RV/100": opt_df["Pitcher RV/100"].map(lambda x: f"{x:+.2f}"),
+            "Hitter vs Pitch (RV/100)": opt_df["Hitter Raw RV/100"].map(lambda x: f"{x:+.2f}" if pd.notna(x) else "---"),
+            "Hitter Pitches": opt_df["Hitter Pitches"],
+            "Hitter Whiff%": opt_df["Hitter Whiff%"].apply(fmt_pct_already100),
+            "Matchup Edge": opt_df["Matchup Edge"].map(lambda x: f"{x:+.2f}"),
+            "Pitcher CSW%": opt_df["CSW%"].apply(fmt_pct),
+            "Best Target": opt_df["Best Target"],
+        })
+        st.dataframe(opt_table, width="stretch", hide_index=True)
+
+        if statcast_bundle is not None:
+            with st.expander("🔍 Explore All 5 Data-Driven MLB Hitter Archetypes (K-Means Clusters)", expanded=False):
+                cs_disp = statcast_bundle["cluster_summary"].copy()
+                for col_p in ("Chase%", "Whiff%", "Z-Whiff%", "BB%", "Barrel%"):
+                    cs_disp[col_p] = cs_disp[col_p].apply(fmt_pct_already100)
+                cs_disp["xwOBA"] = cs_disp["xwOBA"].apply(fmt_avg)
+                for col_rv in ("vs FB (RV/100)", "vs Brk (RV/100)", "vs Off (RV/100)"):
+                    cs_disp[col_rv] = cs_disp[col_rv].map(lambda x: f"{x:+.2f}" if pd.notna(x) else "---")
+                st.dataframe(cs_disp, width="stretch", hide_index=True)
+                st.caption(
+                    "Clustered via K-Means on standardized Baseball Savant Chase%, Whiff%, Zone-Whiff%, BB%, Barrel%, "
+                    "and Fastball/Breaking/Offspeed Run Values across all qualified MLB hitters in the selected Data Window."
+                )
+
+# =========================================================
+# TAB 4: CALL THE PITCH (COACH VS. MODEL TENDENCY QUIZ)
+# =========================================================
+with tab4:
+    st.subheader(f"Coach vs. Model (Tendency Quiz) — {pitcher_label}")
+    st.write("Set up a situation, lock in what pitch you think he *will* throw next, then hit **Reveal Model Prediction**.")
 
     model_bundle = train_pitch_model(f"{last_name}_{first_name}_{start_dt}_{end_dt}", df)
 
@@ -395,7 +1691,7 @@ with tab2:
 
             st.divider()
             dad_pick = st.selectbox("Your Call (Optional — lock in before revealing):", ["Just show me the model"] + classes)
-            submitted = st.form_submit_button("🎯 Reveal Model Prediction", type="primary", use_container_width=True)
+            submitted = st.form_submit_button("🎯 Reveal Model Prediction", type="primary", width="stretch")
 
         if submitted:
             r1 = 1 if m_runners in ("1st Only", "Bases Loaded") else 0
