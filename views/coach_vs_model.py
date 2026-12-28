@@ -5,6 +5,7 @@ import seaborn as sns
 import streamlit as st
 
 from src.constants import filter_df_by_role_and_hand
+from src.glossary import col_tip
 from src.metrics import compute_league_tendency_probs
 from src.modeling import predict_situation_probs, train_pitch_model
 
@@ -58,7 +59,7 @@ def render_coach_vs_model_tab(
             ["Bases Empty", "1st Only", "RISP (2nd)", "RISP (2nd & 3rd)", "Bases Loaded"],
             index=2,
         )
-        m_tto = f6.selectbox("Times Thru Order", ["1st", "2nd", "3rd+"], index=1)
+        m_tto = f6.selectbox("Times Thru Order", ["1st", "2nd", "3rd+"], index=1, help=col_tip("TTO"))
         m_opp = f7.selectbox("Opponent", sorted(cats["opp_team"]))
         m_pnum = f8.slider("Pitch # in At-Bat", min_value=1, max_value=10, value=4)
 
@@ -191,8 +192,15 @@ def render_coach_vs_model_tab(
 
     with st.expander("📈 Model Accuracy & Backtest Stats (Chronological 80/20 Split)"):
         b1, b2, b3, b4 = st.columns(4)
-        b1.metric("Test Sample", f"{metrics['test_n']:,} pitches")
-        b2.metric("Naive Baseline (#1 Pitch)", f"{metrics['naive_acc']:.1f}%")
-        b3.metric("Model Top-1 Accuracy", f"{metrics['top1']:.1f}%", f"{metrics['top1'] - metrics['naive_acc']:+.1f}%")
-        b4.metric("Model Top-2 Accuracy", f"{metrics['top2']:.1f}%")
-        st.caption(f"Multi-class Log-Loss: {metrics['log_loss']:.3f} (lower means sharper probabilities).")
+        b1.metric("Test Sample", f"{metrics['test_n']:,} pitches", help=col_tip("Test Sample"))
+        b2.metric("Naive Baseline (#1 Pitch)", f"{metrics['naive_acc']:.1f}%", help=col_tip("Naive Baseline (#1 Pitch)"))
+        b3.metric(
+            "Model Top-1 Accuracy",
+            f"{metrics['top1']:.1f}%",
+            f"{metrics['top1'] - metrics['naive_acc']:+.1f}%",
+            help=col_tip("Model Top-1 Accuracy"),
+        )
+        b4.metric("Model Top-2 Accuracy", f"{metrics['top2']:.1f}%", help=col_tip("Model Top-2 Accuracy"))
+        st.caption(
+            f"Multi-class Log-Loss: {metrics['log_loss']:.3f} — lower means sharper, more honest probability reads on unseen pitches."
+        )

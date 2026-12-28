@@ -4,20 +4,22 @@ import pandas as pd
 import streamlit as st
 
 from src.constants import COUNT_GROUPS, fmt_avg
+from src.glossary import build_dataframe_column_config, col_tip
 from src.metrics import (
     compute_leaderboard_league_avg_row,
     filter_league_df,
     reaggregate_leaderboard_table,
-    summarize_bip_data,
-    summarize_pa_group,
+    summarize_pitch_group,
 )
 
 SORT_SPEC = {
     "Pitches (High → Low)": ("Pitches", False),
+    "xRV / 100 (Best → Worst)": ("xRV/100", False),
     "Runs Saved / 100 (Best → Worst)": ("Runs Saved/100", False),
+    "xwOBA Allowed (Low → High)": ("xwOBA", True),
+    "BA Allowed (Low → High)": ("BA", True),
     "Whiff% (High → Low)": ("Whiff%", False),
     "CSW% (High → Low)": ("CSW%", False),
-    "BA Allowed (Low → High)": ("BA", True),
     "K% (High → Low)": ("K%", False),
     "Avg Exit Velo (Low → High)": ("Avg EV", True),
     "Hard-Hit% (Low → High)": ("Hard-Hit%", True),
@@ -42,6 +44,7 @@ def _format_display_table(raw_df: pd.DataFrame, is_team_mode: bool) -> pd.DataFr
         "PA": raw_df["PA"].astype(int),
         "BA": raw_df["BA"].round(3),
         "OBP": raw_df["OBP"].round(3),
+        "xwOBA": raw_df["xwOBA"].round(3),
         "K%": (raw_df["K%"] * 100.0).round(1),
         "BB%": (raw_df["BB%"] * 100.0).round(1),
         "Whiff%": (raw_df["Whiff%"] * 100.0).round(1),
@@ -50,6 +53,7 @@ def _format_display_table(raw_df: pd.DataFrame, is_team_mode: bool) -> pd.DataFr
         "Hard-Hit%": (raw_df["Hard-Hit%"] * 100.0).round(1),
         "Barrel%": (raw_df["Barrel%"] * 100.0).round(1),
         "Runs Saved/100": raw_df["Runs Saved/100"].round(2),
+        "xRV/100": raw_df["xRV/100"].round(2),
         "Primary Pitch": raw_df["Primary Pitch"],
     })
     return pd.DataFrame(cols)
@@ -60,6 +64,7 @@ STYLER_FORMATS = {
     "PA": "{:,}",
     "BA": "{:.3f}",
     "OBP": "{:.3f}",
+    "xwOBA": "{:.3f}",
     "K%": "{:.1f}%",
     "BB%": "{:.1f}%",
     "Whiff%": "{:.1f}%",
@@ -68,6 +73,7 @@ STYLER_FORMATS = {
     "Hard-Hit%": "{:.1f}%",
     "Barrel%": "{:.1f}%",
     "Runs Saved/100": "{:+.2f}",
+    "xRV/100": "{:+.2f}",
 }
 
 
@@ -120,11 +126,11 @@ def _render_leaderboard_chart(
                 ref_lbl = f"MLB Team Avg ({int(round(ref_val)):,})"
         elif s_col != "Pitches":
             ref_val = float(mlb_avg_row[s_col]) * (100.0 if is_pct else 1.0)
-            if s_col == "BA":
+            if s_col in ("BA", "OBP", "xwOBA"):
                 ref_lbl = f"{bench_label} ({fmt_avg(ref_val)})"
             elif is_pct:
                 ref_lbl = f"{bench_label} ({ref_val:.1f}%)"
-            elif s_col == "Runs Saved/100":
+            elif s_col in ("Runs Saved/100", "xRV/100"):
                 ref_lbl = f"{bench_label} ({ref_val:+.2f})"
             else:
                 ref_lbl = f"{bench_label} ({ref_val:.1f})"
@@ -142,11 +148,11 @@ def _render_leaderboard_chart(
     max_abs = float(np.nanmax(np.abs(plot_vals))) if len(plot_vals) > 0 else 1.0
     offset = max(max_abs * 0.015, 0.008)
     for i, v in enumerate(plot_vals):
-        if s_col == "BA":
+        if s_col in ("BA", "OBP", "xwOBA"):
             lbl = fmt_avg(v)
         elif is_pct:
             lbl = f"{v:.1f}%"
-        elif s_col == "Runs Saved/100":
+        elif s_col in ("Runs Saved/100", "xRV/100"):
             lbl = f"{v:+.2f}"
         elif s_col == "Pitches":
             lbl = f"{int(v):,}"
@@ -186,7 +192,7 @@ def render_staff_leaderboard_tab(
         return
 
     st.subheader(f"{entity_label} — Pitching Staff Leaderboard ({season_label})")
-    st.caption("Compare and sort across pitch mix, whiff rate, batting average, exit data, and Runs Saved / 100.")
+    st.caption("Compare and sort across pitch mix, whiff rate, traditional BA/OBP, xwOBA, exit data, Runs Saved/100, and luck-adjusted xRV/100.")
 
     is_team_mode = False
     if is_full_league:
@@ -198,10 +204,10 @@ def render_staff_leaderboard_tab(
         )
         is_team_mode = lb_mode == "All 30 MLB Teams"
 
-    sf1, sf2, sf3, sf4 = st.columns([1.2, 1.4, 1.4, 1.2])
+    sf1, sf2, sf3, sf4 = st.columns([1.1, 1.35, 1.65, 1.15])
     lb_hand = sf1.selectbox("vs Batter Hand", ["All", "R", "L"], key="lb_hand")
     lb_count = sf2.selectbox("Count Leverage", COUNT_GROUPS, key="lb_count")
-    lb_sort = sf3.selectbox("Sort By", list(SORT_SPEC.keys()), key="lb_sort")
+    lb_sort = sf3.selectbox("Sort Staff By", list(SORT_SPEC.keys()), key="lb_sort")
 
     if is_full_league and is_team_mode:
         min_p_lb = sf4.slider("Min Pitches", min_value=100, max_value=15000, value=1000, step=100, key="lb_min_p_team")
@@ -235,10 +241,7 @@ def render_staff_leaderboard_tab(
         for (_, pname), grp in lb_df.groupby(["pitcher", "pitcher_name"], observed=True):
             if len(grp) < min_p_lb:
                 continue
-            pa_st = summarize_pa_group(grp[grp["is_pa_end"]])
-            bip_st = summarize_bip_data(grp)
-            sw = int(grp["is_swing"].sum())
-            wh = int(grp["is_whiff"].sum())
+            pg = summarize_pitch_group(grp)
             vc_p = grp["pitch_name"].value_counts()
             top_p = f"{vc_p.index[0]} ({vc_p.iloc[0] / len(grp) * 100:.0f}%)"
             role_mode = grp["role_code"].mode().iloc[0] if "role_code" in grp.columns else "RP"
@@ -248,18 +251,20 @@ def render_staff_leaderboard_tab(
                 "Pitcher": pname,
                 "Role": role_mode,
                 "Throws": hand_mode,
-                "Pitches": len(grp),
-                "PA": pa_st["PA"],
-                "BA": pa_st["BA"],
-                "OBP": pa_st["OBP"],
-                "K%": pa_st["K%"],
-                "BB%": pa_st["BB%"],
-                "Whiff%": (wh / sw) if sw > 0 else np.nan,
-                "CSW%": float(grp["is_csw"].mean()),
-                "Avg EV": bip_st["Avg_EV"],
-                "Hard-Hit%": bip_st["HardHit%"],
-                "Barrel%": bip_st["Barrel%"],
-                "Runs Saved/100": float(grp["pitcher_rv"].mean() * 100) if grp["pitcher_rv"].notna().any() else np.nan,
+                "Pitches": pg["Pitches"],
+                "PA": pg["PA"],
+                "BA": pg["BA"],
+                "OBP": pg["OBP"],
+                "xwOBA": pg["xwOBA"],
+                "K%": pg["K%"],
+                "BB%": pg["BB%"],
+                "Whiff%": pg["Whiff%"],
+                "CSW%": pg["CSW%"],
+                "Avg EV": pg["Avg_EV"],
+                "Hard-Hit%": pg["HardHit%"],
+                "Barrel%": pg["Barrel%"],
+                "Runs Saved/100": pg["RV/100"],
+                "xRV/100": pg["xRV/100"],
                 "Primary Pitch": top_p,
             })
         lb_raw = pd.DataFrame(staff_rows)
@@ -305,12 +310,19 @@ def render_staff_leaderboard_tab(
     styled = lb_display.style.format(STYLER_FORMATS, na_rep="---")
     if mlb_avg_row is not None:
         styled = styled.apply(_highlight_bench_row, id_col=id_col, pinned_label=pinned_label, axis=1)
+    col_cfg = build_dataframe_column_config(
+        lb_display.columns,
+        overrides={
+            id_col: st.column_config.TextColumn(id_col, width="medium"),
+            "Pitches": st.column_config.Column("Pitches", width="medium", help=col_tip("Pitches")),
+        },
+    )
     st.dataframe(
         styled,
         width="stretch",
         hide_index=True,
         height=540,
-        column_config={id_col: st.column_config.TextColumn(id_col, width="medium")},
+        column_config=col_cfg,
     )
 
     chart_limit = 30 if (is_full_league and is_team_mode) else 12

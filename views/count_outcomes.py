@@ -10,30 +10,105 @@ from src.constants import (
     fmt_avg,
     fmt_delta_vs_mlb,
     fmt_pct,
+    fmt_signed,
 )
+from src.glossary import build_dataframe_column_config, col_tip
 from src.metrics import (
     filter_league_df,
     reaggregate_count_outcomes,
     summarize_pa_group,
+    summarize_pitch_group,
 )
 
+FUNNEL_MATRIX_OPTIONS = [
+    "Thrown %",
+    "Swing %",
+    "Called Strike %",
+    "In-Play %",
+    "Whiff/Swing %",
+    "BA",
+    "xwOBAcon",
+    "xRV / 100",
+]
 
-def _style_mix_diff_cell(val) -> str:
+FUNNEL_METRIC_META = {
+    "Thrown %": ("usage", "pct100", None),
+    "Swing %": ("Swing%", "pct", None),
+    "Called Strike %": ("CS%", "pct", True),
+    "In-Play %": ("In-Play%", "pct", None),
+    "Whiff/Swing %": ("Whiff%", "pct", True),
+    "BA": ("BA", "avg", False),
+    "xwOBAcon": ("xwOBAcon", "avg", False),
+    "xRV / 100": ("xRV/100", "num2", True),
+}
+
+
+def _fmt_matrix_val(val, kind: str) -> str:
+    if val is None or pd.isna(val):
+        return "---"
+    if kind == "pct100":
+        return f"{float(val):.1f}%"
+    if kind == "pct":
+        return fmt_pct(val)
+    if kind == "avg":
+        return fmt_avg(val)
+    return f"{float(val):+.2f}"
+
+
+def _fmt_matrix_diff(val, bench_val, kind: str) -> str:
+    if val is None or bench_val is None or pd.isna(val) or pd.isna(bench_val):
+        return "---"
+    diff = float(val) - float(bench_val)
+    if kind == "pct100":
+        return f"{diff:+.1f}%"
+    if kind == "pct":
+        return f"{diff * 100.0:+.1f}%"
+    if kind == "avg":
+        return f"{diff:+.3f}"
+    return f"{diff:+.2f}"
+
+
+def _style_funnel_diff_cell(val, kind: str, higher_is_better: bool | None) -> str:
     if not isinstance(val, str) or val in ("---", ""):
         return ""
     try:
         num = float(val.replace("%", "").replace("+", ""))
     except ValueError:
         return ""
-    if num >= 10.0:
-        return "background-color: rgba(31, 119, 180, 0.34); font-weight: 600;"
-    if num >= 4.0:
-        return "background-color: rgba(31, 119, 180, 0.16);"
-    if num <= -10.0:
-        return "background-color: rgba(214, 39, 40, 0.32); font-weight: 600;"
-    if num <= -4.0:
-        return "background-color: rgba(214, 39, 40, 0.15);"
-    return ""
+
+    if kind in ("pct", "pct100"):
+        hi, lo = 10.0, 4.0
+    elif kind == "avg":
+        hi, lo = 0.060, 0.025
+    else:
+        hi, lo = 2.0, 0.75
+
+    if abs(num) < lo:
+        return ""
+
+    if higher_is_better is None:
+        if num >= hi:
+            return "background-color: rgba(31, 119, 180, 0.30); font-weight: 600;"
+        if num >= lo:
+            return "background-color: rgba(31, 119, 180, 0.14);"
+        if num <= -hi:
+            return "background-color: rgba(214, 39, 40, 0.28); font-weight: 600;"
+        return "background-color: rgba(214, 39, 40, 0.13);"
+
+    good_sign = num if higher_is_better else -num
+    if good_sign >= hi:
+        return "background-color: rgba(44, 160, 44, 0.30); font-weight: 600;"
+    if good_sign >= lo:
+        return "background-color: rgba(44, 160, 44, 0.14);"
+    if good_sign <= -hi:
+        return "background-color: rgba(214, 39, 40, 0.30); font-weight: 600;"
+    return "background-color: rgba(214, 39, 40, 0.14);"
+
+
+def _compute_cell_metric(stats: dict, metric_key: str, tot_n: int) -> float:
+    if metric_key == "usage":
+        return (stats["Pitches"] / tot_n * 100.0) if tot_n > 0 else np.nan
+    return stats.get(metric_key, np.nan)
 
 
 def render_count_outcomes_tab(
@@ -47,10 +122,10 @@ def render_count_outcomes_tab(
     staff_role_filter: str | None = None,
     staff_hand_filter: str | None = None,
 ) -> None:
-    st.subheader(f"{entity_label} — Batting Average, Terminal Outcomes & Pitch Mix by Count")
+    st.subheader(f"{entity_label} — Batting Average, Terminal Outcomes & Pitch Funnel by Count")
     st.caption(
-        "Every plate appearance that ended (Out, Hit, Strikeout, Walk, or HBP) plus the exact percentage "
-        "of each pitch type thrown in every count."
+        "Every plate appearance that ended (Out, Hit, Strikeout, Walk, or HBP) alongside the full "
+        "pitch decision-to-damage funnel (`Take%`, `CS%`, `Swing%`, `In-Play%`, `xwOBAcon`, `xRV/100`) in every count."
     )
 
     disabled_note = "Not segmented in pre-aggregated Full League mode." if is_full_league else None
@@ -58,7 +133,7 @@ def render_count_outcomes_tab(
     co_hand = c2_1.selectbox("Batter Hand", ["All", "R", "L"], key="co_hand")
     co_bases = c2_2.selectbox("Base State", ["Any", "Bases Empty", "Runners On", "RISP (2nd/3rd)"], key="co_bases")
     co_pitch = c2_3.selectbox("Ending Pitch Type", ["All"] + pitch_list, key="co_pitch")
-    co_tto = c2_4.selectbox("Times Thru Order", ["Any", "1st", "2nd", "3rd+"], key="co_tto", disabled=is_full_league, help=disabled_note)
+    co_tto = c2_4.selectbox("Times Thru Order", ["Any", "1st", "2nd", "3rd+"], key="co_tto", disabled=is_full_league, help=disabled_note or col_tip("TTO"))
 
     if is_full_league:
         all_cnt_co = filter_league_df(
@@ -128,21 +203,21 @@ def render_count_outcomes_tab(
 
     bb_hbp_rate = overall["BB_HBP%"]
     k1, k2, k3, k4, k5 = st.columns([0.8, 1.05, 1.05, 1.05, 1.05])
-    k1.metric("Completed PAs", f"{overall['PA']:,}")
+    k1.metric("Completed PAs", f"{overall['PA']:,}", help=col_tip("Completed PAs"))
     if show_mlb_cmp:
         ba_d, ba_c = fmt_delta_vs_mlb(overall["BA"], mlb_overall.get("BA"), kind="avg", higher_is_better=False, bench_label=bench_label)
         obp_d, obp_c = fmt_delta_vs_mlb(overall["OBP"], mlb_overall.get("OBP"), kind="avg", higher_is_better=False, bench_label=bench_label)
         k_d, k_c = fmt_delta_vs_mlb(overall["K%"], mlb_overall.get("K%"), kind="pct", higher_is_better=True, bench_label=bench_label)
         bh_d, bh_c = fmt_delta_vs_mlb(bb_hbp_rate, mlb_overall.get("BB_HBP%"), kind="pct", higher_is_better=False, bench_label=bench_label)
-        k2.metric("Overall BA", fmt_avg(overall["BA"]), delta=ba_d, delta_color=ba_c)
-        k3.metric("Overall OBP", fmt_avg(overall["OBP"]), delta=obp_d, delta_color=obp_c)
-        k4.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]), delta=k_d, delta_color=k_c)
-        k5.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate), delta=bh_d, delta_color=bh_c)
+        k2.metric("Overall BA", fmt_avg(overall["BA"]), delta=ba_d, delta_color=ba_c, help=col_tip("Overall BA"))
+        k3.metric("Overall OBP", fmt_avg(overall["OBP"]), delta=obp_d, delta_color=obp_c, help=col_tip("Overall OBP"))
+        k4.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]), delta=k_d, delta_color=k_c, help=col_tip("Strikeout Rate (K%)"))
+        k5.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate), delta=bh_d, delta_color=bh_c, help=col_tip("Walk + HBP Rate"))
     else:
-        k2.metric("Overall BA", fmt_avg(overall["BA"]))
-        k3.metric("Overall OBP", fmt_avg(overall["OBP"]))
-        k4.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]))
-        k5.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate))
+        k2.metric("Overall BA", fmt_avg(overall["BA"]), help=col_tip("Overall BA"))
+        k3.metric("Overall OBP", fmt_avg(overall["OBP"]), help=col_tip("Overall OBP"))
+        k4.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]), help=col_tip("Strikeout Rate (K%)"))
+        k5.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate), help=col_tip("Walk + HBP Rate"))
 
     overall_row = overall.copy()
     overall_row["Count"] = "ALL COUNTS"
@@ -171,7 +246,10 @@ def render_count_outcomes_tab(
         width="stretch",
         hide_index=True,
         height=495,
-        column_config={"Count": st.column_config.TextColumn("Count", width="medium")},
+        column_config=build_dataframe_column_config(
+            display_table.columns,
+            overrides={"Count": st.column_config.TextColumn("Count", width="medium")},
+        ),
     )
 
     ch_left, ch_right = st.columns(2)
@@ -281,139 +359,190 @@ def render_count_outcomes_tab(
             st.pyplot(fig_mix)
             plt.close(fig_mix)
 
-    # Pitch Type Percentage Thrown by Count
+    # Upgraded 12-Count x Pitch Funnel Matrix
     st.divider()
     hdr_c1, hdr_c2 = st.columns([2.2, 1.1])
-    hdr_c1.markdown("**Pitch Type Percentage Thrown by Count**")
+    hdr_c1.markdown("**Count × Pitch Funnel Matrix**")
     diff_mix_toggle = False
     if show_mlb_cmp and not mlb_all_co.empty:
-        diff_mix_toggle = hdr_c2.toggle(f"Diff vs. {bench_label} (%)", value=False, key="co_mix_diff_mlb")
+        diff_mix_toggle = hdr_c2.toggle(f"Diff vs. {bench_label}", value=False, key="co_mix_diff_mlb")
 
-    mix_scope = st.radio(
+    sel_c1, sel_c2 = st.columns([1.6, 1.4])
+    matrix_metric = sel_c1.selectbox(
+        "Matrix Metric:",
+        FUNNEL_MATRIX_OPTIONS,
+        index=0,
+        key="co_matrix_metric",
+        help="Switch across usage, swing/take decisions, contact rate, BA, expected contact damage, and luck-adjusted xRV/100.",
+    )
+    metric_key, metric_kind, metric_higher_better = FUNNEL_METRIC_META[matrix_metric]
+    is_usage_mode = matrix_metric == "Thrown %"
+    mix_scope = sel_c2.radio(
         "Calculate Pitch Type % Over:",
         ["All Pitches Thrown in Count", "PA-Ending Pitches Only"],
         horizontal=True,
         key="co_mix_scope",
+        disabled=not is_usage_mode,
+        help=None if is_usage_mode else "Full-pitch funnel metrics evaluate across all pitches thrown in that count.",
     )
+    use_pa_only = is_usage_mode and (mix_scope == "PA-Ending Pitches Only")
+
+    ordered_pitches: list[str] = []
+    pct_rows_display: list[dict] = []
+    pct_rows_numeric: list[dict] = []
 
     if is_full_league:
-        val_col = "pitches" if mix_scope == "All Pitches Thrown in Count" else "pa"
+        val_col = "pa" if use_pa_only else "pitches"
         mix_tot_by_p = all_cnt_co.groupby("pitch_name", observed=True)[val_col].sum().sort_values(ascending=False)
         total_mix_n = int(mix_tot_by_p.sum())
         ordered_pitches = mix_tot_by_p[mix_tot_by_p >= max(50, int(total_mix_n * 0.004))].index.tolist()
         if not ordered_pitches:
             ordered_pitches = mix_tot_by_p.index.tolist()
 
-        pct_rows_display = []
-        pct_rows_numeric = []
         for cnt in ALL_COUNTS + ["ALL COUNTS"]:
             c_slice = all_cnt_co if cnt == "ALL COUNTS" else all_cnt_co[all_cnt_co["count_str"] == cnt]
             tot_c = int(c_slice[val_col].sum())
-            vc_c = c_slice.groupby("pitch_name", observed=True)[val_col].sum()
-            if diff_mix_toggle:
-                m_slice = mlb_all_co if cnt == "ALL COUNTS" else mlb_all_co[mlb_all_co["count_str"] == cnt]
-                m_tot_c = float(m_slice[val_col].sum()) if not m_slice.empty else 0.0
-                m_vc_c = m_slice.groupby("pitch_name", observed=True)[val_col].sum() if m_tot_c > 0 else pd.Series(dtype=float)
+            m_slice = (
+                (mlb_all_co if cnt == "ALL COUNTS" else mlb_all_co[mlb_all_co["count_str"] == cnt])
+                if diff_mix_toggle
+                else pd.DataFrame()
+            )
+            m_tot_c = int(m_slice[val_col].sum()) if (diff_mix_toggle and not m_slice.empty) else 0
 
-            row_disp = {"Count": cnt, "Pitches" if val_col == "pitches" else "PAs": tot_c}
-            row_num = {"Count": cnt, "Pitches": tot_c}
+            row_disp: dict = {"Count": cnt, "PAs" if use_pa_only else "Pitches": tot_c}
+            row_num: dict = {"Count": cnt, "Pitches": tot_c}
             for p_col in ordered_pitches:
-                pct_val = (float(vc_c.get(p_col, 0)) / tot_c * 100.0) if tot_c > 0 else 0.0
-                row_num[p_col] = pct_val
-                if diff_mix_toggle:
-                    if tot_c > 0 and m_tot_c > 0:
-                        bench_pct = float(m_vc_c.get(p_col, 0.0)) / m_tot_c * 100.0
-                        row_disp[p_col] = f"{pct_val - bench_pct:+.1f}%"
-                    else:
-                        row_disp[p_col] = "---"
+                p_sub = c_slice[c_slice["pitch_name"] == p_col]
+                if is_usage_mode:
+                    val = (float(p_sub[val_col].sum()) / tot_c * 100.0) if tot_c > 0 else np.nan
+                    bench_val = (
+                        (float(m_slice[m_slice["pitch_name"] == p_col][val_col].sum()) / m_tot_c * 100.0)
+                        if (diff_mix_toggle and m_tot_c > 0)
+                        else np.nan
+                    )
                 else:
-                    row_disp[p_col] = f"{pct_val:.1f}%" if tot_c > 0 else "---"
+                    st_cell = reaggregate_count_outcomes(p_sub)
+                    val = _compute_cell_metric(st_cell, metric_key, tot_c)
+                    if diff_mix_toggle and not m_slice.empty:
+                        mp_sub = m_slice[m_slice["pitch_name"] == p_col]
+                        bench_val = _compute_cell_metric(reaggregate_count_outcomes(mp_sub), metric_key, m_tot_c) if not mp_sub.empty else np.nan
+                    else:
+                        bench_val = np.nan
+
+                row_num[p_col] = 0.0 if (is_usage_mode and pd.isna(val)) else val
+                row_disp[p_col] = _fmt_matrix_diff(val, bench_val, metric_kind) if diff_mix_toggle else _fmt_matrix_val(val, metric_kind)
             pct_rows_display.append(row_disp)
             if cnt != "ALL COUNTS":
                 pct_rows_numeric.append(row_num)
     else:
-        mix_src = all_cnt_sub if mix_scope == "All Pitches Thrown in Count" else all_cnt_sub[all_cnt_sub["is_pa_end"]]
-        ordered_pitches = []
-        pct_rows_display = []
-        pct_rows_numeric = []
+        mix_src = all_cnt_sub[all_cnt_sub["is_pa_end"]] if use_pa_only else all_cnt_sub
         if not mix_src.empty:
             vc_all = mix_src["pitch_name"].value_counts()
             ordered_pitches = vc_all[vc_all >= max(3, int(len(mix_src) * 0.004))].index.tolist()
             if not ordered_pitches:
                 ordered_pitches = vc_all.index.tolist()
 
-            mlb_val_col = "pitches" if mix_scope == "All Pitches Thrown in Count" else "pa"
+            mlb_val_col = "pa" if use_pa_only else "pitches"
             for cnt in ALL_COUNTS + ["ALL COUNTS"]:
                 c_slice = mix_src if cnt == "ALL COUNTS" else mix_src[mix_src["count_str"] == cnt]
                 tot_c = len(c_slice)
-                vc_c = c_slice["pitch_name"].value_counts()
+                m_slice = (
+                    (mlb_all_co if cnt == "ALL COUNTS" else mlb_all_co[mlb_all_co["count_str"] == cnt])
+                    if diff_mix_toggle
+                    else pd.DataFrame()
+                )
+                m_tot_c = int(m_slice[mlb_val_col].sum()) if (diff_mix_toggle and not m_slice.empty) else 0
 
-                if diff_mix_toggle:
-                    m_slice = mlb_all_co if cnt == "ALL COUNTS" else mlb_all_co[mlb_all_co["count_str"] == cnt]
-                    m_tot_c = float(m_slice[mlb_val_col].sum()) if not m_slice.empty else 0.0
-                    m_vc_c = m_slice.groupby("pitch_name", observed=True)[mlb_val_col].sum() if m_tot_c > 0 else pd.Series(dtype=float)
-
-                row_disp = {"Count": cnt, "Pitches": tot_c}
+                row_disp = {"Count": cnt, "PAs" if use_pa_only else "Pitches": tot_c}
                 row_num = {"Count": cnt, "Pitches": tot_c}
                 for p_col in ordered_pitches:
-                    pct_val = (vc_c.get(p_col, 0) / tot_c * 100.0) if tot_c > 0 else 0.0
-                    row_num[p_col] = pct_val
-                    if diff_mix_toggle:
-                        if tot_c > 0 and m_tot_c > 0:
-                            mlb_pct = float(m_vc_c.get(p_col, 0.0)) / m_tot_c * 100.0
-                            row_disp[p_col] = f"{pct_val - mlb_pct:+.1f}%"
-                        else:
-                            row_disp[p_col] = "---"
+                    p_sub = c_slice[c_slice["pitch_name"] == p_col]
+                    if is_usage_mode:
+                        val = (len(p_sub) / tot_c * 100.0) if tot_c > 0 else np.nan
+                        bench_val = (
+                            (float(m_slice[m_slice["pitch_name"] == p_col][mlb_val_col].sum()) / m_tot_c * 100.0)
+                            if (diff_mix_toggle and m_tot_c > 0)
+                            else np.nan
+                        )
                     else:
-                        row_disp[p_col] = f"{pct_val:.1f}%" if tot_c > 0 else "---"
+                        st_cell = summarize_pitch_group(p_sub) if not p_sub.empty else {}
+                        val = _compute_cell_metric(st_cell, metric_key, tot_c) if st_cell else np.nan
+                        if diff_mix_toggle and not m_slice.empty:
+                            mp_sub = m_slice[m_slice["pitch_name"] == p_col]
+                            bench_val = _compute_cell_metric(reaggregate_count_outcomes(mp_sub), metric_key, m_tot_c) if not mp_sub.empty else np.nan
+                        else:
+                            bench_val = np.nan
+
+                    row_num[p_col] = 0.0 if (is_usage_mode and pd.isna(val)) else val
+                    row_disp[p_col] = _fmt_matrix_diff(val, bench_val, metric_kind) if diff_mix_toggle else _fmt_matrix_val(val, metric_kind)
                 pct_rows_display.append(row_disp)
                 if cnt != "ALL COUNTS":
                     pct_rows_numeric.append(row_num)
 
     if pct_rows_display:
         mix_tbl_df = pd.DataFrame(pct_rows_display)
+        mtx_tip = col_tip(matrix_metric)
+        mtx_overrides = {"Count": st.column_config.TextColumn("Count", width="medium")}
+        if mtx_tip:
+            for p_col in ordered_pitches:
+                mtx_overrides[p_col] = st.column_config.Column(p_col, help=mtx_tip)
+        col_cfg_mtx = build_dataframe_column_config(
+            mix_tbl_df.columns,
+            overrides=mtx_overrides,
+        )
         if diff_mix_toggle:
-            styled = mix_tbl_df.style.map(_style_mix_diff_cell, subset=ordered_pitches)
-            st.dataframe(styled, width="stretch", hide_index=True, height=495)
-            st.caption(f"Blue = over-throws vs. {bench_label} in that count • Red = under-throws vs. {bench_label} (percentage points).")
-        else:
-            st.dataframe(mix_tbl_df, width="stretch", hide_index=True, height=495)
-
-        num_df = pd.DataFrame(pct_rows_numeric)
-        num_df = num_df[num_df["Pitches"] > 0]
-        if not num_df.empty:
-            fig_pmix, ax_pmix = plt.subplots(figsize=(11.5, 4.2))
-            palette_p = sns.color_palette("tab10", n_colors=len(ordered_pitches))
-            bottoms = np.zeros(len(num_df))
-            x_cnts = num_df["Count"].values
-            for idx_p, p_col in enumerate(ordered_pitches):
-                vals = num_df[p_col].values
-                ax_pmix.bar(
-                    x_cnts, vals, bottom=bottoms, label=p_col,
-                    color=palette_p[idx_p], edgecolor="white", linewidth=0.5,
-                )
-                for xi, (v, btm) in enumerate(zip(vals, bottoms)):
-                    if v >= 11.0:
-                        ax_pmix.text(
-                            xi, btm + v / 2, f"{v:.0f}%",
-                            ha="center", va="center", fontsize=7.5, color="white", fontweight="bold",
-                        )
-                bottoms += vals
-            ax_pmix.set_ylim(0, 108)
-            ax_pmix.set_ylabel("Pitch Usage (%)")
-            ax_pmix.set_xlabel("Count")
-            ax_pmix.set_title(f"{entity_label} — Pitch Mix (%) by Count ({mix_scope})")
-            ax_pmix.legend(
-                loc="upper center", bbox_to_anchor=(0.5, 1.18),
-                ncol=min(6, len(ordered_pitches)), fontsize=8, frameon=False,
+            styled = mix_tbl_df.style.map(
+                lambda v: _style_funnel_diff_cell(v, metric_kind, metric_higher_better),
+                subset=ordered_pitches,
             )
-            plt.tight_layout()
-            st.pyplot(fig_pmix)
-            plt.close(fig_pmix)
+            st.dataframe(styled, width="stretch", hide_index=True, height=495, column_config=col_cfg_mtx)
+            if metric_higher_better is None:
+                st.caption(f"Showing **{matrix_metric}** vs. {bench_label} (Blue = higher than benchmark • Red = lower than benchmark).")
+            else:
+                st.caption(f"Showing **{matrix_metric}** vs. {bench_label} (Green = better for pitcher • Red = worse for pitcher).")
+        else:
+            st.dataframe(mix_tbl_df, width="stretch", hide_index=True, height=495, column_config=col_cfg_mtx)
 
-    # Single-count drill-down
+        if is_usage_mode:
+            num_df = pd.DataFrame(pct_rows_numeric)
+            num_df = num_df[num_df["Pitches"] > 0]
+            if not num_df.empty:
+                fig_pmix, ax_pmix = plt.subplots(figsize=(11.5, 4.2))
+                palette_p = sns.color_palette("tab10", n_colors=len(ordered_pitches))
+                bottoms = np.zeros(len(num_df))
+                x_cnts = num_df["Count"].values
+                for idx_p, p_col in enumerate(ordered_pitches):
+                    vals = num_df[p_col].values
+                    ax_pmix.bar(
+                        x_cnts, vals, bottom=bottoms, label=p_col,
+                        color=palette_p[idx_p], edgecolor="white", linewidth=0.5,
+                    )
+                    for xi, (v, btm) in enumerate(zip(vals, bottoms)):
+                        if v >= 11.0:
+                            ax_pmix.text(
+                                xi, btm + v / 2, f"{v:.0f}%",
+                                ha="center", va="center", fontsize=7.5, color="white", fontweight="bold",
+                            )
+                    bottoms += vals
+                ax_pmix.set_ylim(0, 108)
+                ax_pmix.set_ylabel("Pitch Usage (%)")
+                ax_pmix.set_xlabel("Count")
+                ax_pmix.set_title(f"{entity_label} — Pitch Mix (%) by Count ({mix_scope})")
+                ax_pmix.legend(
+                    loc="upper center", bbox_to_anchor=(0.5, 1.18),
+                    ncol=min(6, len(ordered_pitches)), fontsize=8, frameon=False,
+                )
+                plt.tight_layout()
+                st.pyplot(fig_pmix)
+                plt.close(fig_pmix)
+
+    # Single-count drill-down (full decision-to-damage funnel + BA kept prominent)
     st.divider()
-    st.markdown("**Drill Down Into Any Single Count (Usage % & Outcomes by Pitch Type)**")
+    st.markdown("**Single-Count Drill-Down (by Pitch Type — Decision Funnel to Damage)**")
+    st.info(
+        "⚾ **Dugout Read:** Always read **`BA`** right next to **`In-Play%`** and **`xRV/100`** — "
+        "a pitch that freezes hitters for strikes 90% of the time can print a `.500` BA on 2% balls in play while still saving runs."
+    )
     drill_count = st.selectbox("Inspect Count:", ALL_COUNTS, index=ALL_COUNTS.index("1-2"), key="co_drill")
 
     mlb_drill_map = {}
@@ -424,9 +553,8 @@ def render_count_outcomes_tab(
             for p_name, grp_m in md.groupby("pitch_name", observed=True):
                 agg_m = reaggregate_count_outcomes(grp_m)
                 mlb_drill_map[p_name] = {
-                    "thrown_pct": agg_m["Pitches"] / md_tot * 100.0,
-                    "whiff_pct": agg_m["Whiff%"],
-                    "rv100": agg_m["RV100"],
+                    "in_play_pct": agg_m.get("In-Play%"),
+                    "xrv100": agg_m.get("xRV/100"),
                 }
 
     p_rows = []
@@ -439,63 +567,67 @@ def render_count_outcomes_tab(
                 m_ref = mlb_drill_map.get(p_name)
                 row_d = {
                     "Pitch Type": p_name,
-                    "Total Pitches": st_p["Pitches"],
-                    "Thrown %": f"{st_p['Pitches'] / tot_p * 100.0:.1f}%",
+                    "Pitches": int(st_p["Pitches"]),
+                    "Thrown%": f"{st_p['Pitches'] / tot_p * 100.0:.1f}%",
+                    "Take%": fmt_pct(st_p.get("Take%")),
+                    "CS%": fmt_pct(st_p.get("CS%")),
+                    "Swing%": fmt_pct(st_p.get("Swing%")),
+                    "Whiff%": fmt_pct(st_p.get("Whiff%")),
+                    "In-Play%": fmt_pct(st_p.get("In-Play%")),
                 }
                 if show_mlb_cmp:
-                    row_d[f"{bench_label} Thrown %"] = f"{m_ref['thrown_pct']:.1f}%" if m_ref else "---"
-                row_d["Whiff%"] = fmt_pct(st_p["Whiff%"])
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} Whiff%"] = fmt_pct(m_ref["whiff_pct"]) if m_ref else "---"
-                row_d["Runs Saved / 100"] = f"{st_p['RV100']:+.2f}" if pd.notna(st_p["RV100"]) else "---"
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} RV/100"] = f"{m_ref['rv100']:+.2f}" if (m_ref and pd.notna(m_ref["rv100"])) else "---"
+                    row_d[f"{bench_label} In-Play%"] = fmt_pct(m_ref["in_play_pct"]) if m_ref else "---"
                 row_d.update({
                     "BA": fmt_avg(st_p["BA"]),
-                    "OBP": fmt_avg(st_p["OBP"]),
-                    "Ended PAs": st_p["PA"],
-                    "K": st_p["K"],
-                    "Outs": st_p["Outs"],
-                    "Hits": st_p["Hits"],
-                    "BB+HBP": st_p["BB"] + st_p["HBP"],
+                    "xBA": fmt_avg(st_p.get("xBA")),
+                    "wOBA": fmt_avg(st_p.get("wOBA")),
+                    "xwOBA": fmt_avg(st_p.get("xwOBA")),
+                    "xwOBAcon": fmt_avg(st_p.get("xwOBAcon")),
+                    "RV/100": fmt_signed(st_p.get("RV/100"), decimals=2),
+                    "xRV/100": fmt_signed(st_p.get("xRV/100"), decimals=2),
                 })
+                if show_mlb_cmp:
+                    row_d[f"{bench_label} xRV/100"] = fmt_signed(m_ref["xrv100"], decimals=2) if m_ref else "---"
                 p_rows.append(row_d)
     else:
         drill_all = all_cnt_sub[all_cnt_sub["count_str"] == drill_count]
         if not drill_all.empty:
             tot_p = len(drill_all)
             for p_name, grp in drill_all.groupby("pitch_name", observed=True):
-                st_p = summarize_pa_group(grp[grp["is_pa_end"]])
-                sw = int(grp["is_swing"].sum())
-                wh = int(grp["is_whiff"].sum())
-                rv100 = float(grp["pitcher_rv"].mean() * 100) if grp["pitcher_rv"].notna().any() else np.nan
+                st_p = summarize_pitch_group(grp)
                 m_ref = mlb_drill_map.get(p_name)
                 row_d = {
                     "Pitch Type": p_name,
-                    "Total Pitches": len(grp),
-                    "Thrown %": f"{len(grp) / tot_p * 100.0:.1f}%",
+                    "Pitches": int(st_p["Pitches"]),
+                    "Thrown%": f"{st_p['Pitches'] / tot_p * 100.0:.1f}%",
+                    "Take%": fmt_pct(st_p.get("Take%")),
+                    "CS%": fmt_pct(st_p.get("CS%")),
+                    "Swing%": fmt_pct(st_p.get("Swing%")),
+                    "Whiff%": fmt_pct(st_p.get("Whiff%")),
+                    "In-Play%": fmt_pct(st_p.get("In-Play%")),
                 }
                 if show_mlb_cmp:
-                    row_d[f"{bench_label} Thrown %"] = f"{m_ref['thrown_pct']:.1f}%" if m_ref else "---"
-                row_d["Whiff%"] = f"{wh / sw * 100.0:.1f}%" if sw > 0 else "---"
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} Whiff%"] = fmt_pct(m_ref["whiff_pct"]) if m_ref else "---"
-                row_d["Runs Saved / 100"] = f"{rv100:+.2f}" if pd.notna(rv100) else "---"
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} RV/100"] = f"{m_ref['rv100']:+.2f}" if (m_ref and pd.notna(m_ref["rv100"])) else "---"
+                    row_d[f"{bench_label} In-Play%"] = fmt_pct(m_ref["in_play_pct"]) if m_ref else "---"
                 row_d.update({
                     "BA": fmt_avg(st_p["BA"]),
-                    "OBP": fmt_avg(st_p["OBP"]),
-                    "Ended PAs": st_p["PA"],
-                    "K": st_p["K"],
-                    "Outs": st_p["Outs"],
-                    "Hits": st_p["Hits"],
-                    "BB+HBP": st_p["BB"] + st_p["HBP"],
+                    "xBA": fmt_avg(st_p.get("xBA")),
+                    "wOBA": fmt_avg(st_p.get("wOBA")),
+                    "xwOBA": fmt_avg(st_p.get("xwOBA")),
+                    "xwOBAcon": fmt_avg(st_p.get("xwOBAcon")),
+                    "RV/100": fmt_signed(st_p.get("RV/100"), decimals=2),
+                    "xRV/100": fmt_signed(st_p.get("xRV/100"), decimals=2),
                 })
+                if show_mlb_cmp:
+                    row_d[f"{bench_label} xRV/100"] = fmt_signed(m_ref["xrv100"], decimals=2) if m_ref else "---"
                 p_rows.append(row_d)
 
     if not p_rows:
         st.info(f"No pitches found on a **{drill_count}** count with current filters.")
     else:
-        drill_tbl = pd.DataFrame(p_rows).sort_values("Total Pitches", ascending=False)
-        st.dataframe(drill_tbl, width="stretch", hide_index=True)
+        drill_tbl = pd.DataFrame(p_rows).sort_values("Pitches", ascending=False).reset_index(drop=True)
+        st.dataframe(
+            drill_tbl,
+            width="stretch",
+            hide_index=True,
+            column_config=build_dataframe_column_config(drill_tbl.columns),
+        )

@@ -137,7 +137,8 @@ def enrich_statcast_df(df: pd.DataFrame, keep_sort_ids: bool = False) -> pd.Data
     for col in (
         "balls", "strikes", "outs_when_up", "inning", "plate_x", "plate_z", "sz_top", "sz_bot",
         "batter", "pitcher", "launch_speed", "launch_angle", "estimated_ba_using_speedangle",
-        "estimated_woba_using_speedangle", "hit_distance_sc", "launch_speed_angle", "game_year",
+        "estimated_woba_using_speedangle", "estimated_slg_using_speedangle",
+        "woba_value", "woba_denom", "hit_distance_sc", "launch_speed_angle", "game_year",
     ):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -284,8 +285,37 @@ def enrich_statcast_df(df: pd.DataFrame, keep_sort_ids: bool = False) -> pd.Data
     df["is_swing"] = df["description"].isin(SWING_DESCS)
     df["is_whiff"] = df["description"].isin(WHIFF_DESCS)
     df["is_called_strike"] = df["description"].eq("called_strike")
+    df["is_take"] = ~df["is_swing"]
+    df["is_ball"] = df["is_take"] & (~df["is_called_strike"])
+    df["is_foul"] = df["description"].isin({"foul", "foul_bunt"})
+    df["is_bip"] = df["description"].eq("hit_into_play")
     df["is_csw"] = df["is_whiff"] | df["is_called_strike"]
     df["is_pa_end"] = df["events"].isin(PA_EVENTS)
+
+    # Luck-adjusted expected run value (positive = runs saved by pitcher)
+    bip_xw_mask = (
+        df["is_bip"]
+        & df["estimated_woba_using_speedangle"].notna()
+        & df["woba_value"].notna()
+        & df["delta_run_exp"].notna()
+    )
+    df["pitcher_xrv"] = np.where(
+        bip_xw_mask,
+        -(df["delta_run_exp"] + (df["estimated_woba_using_speedangle"] - df["woba_value"]) / 1.22),
+        df["pitcher_rv"],
+    )
+
+    # PA-level xwOBA value (Statcast convention: xwOBA on BIP when available, else woba_value for K/BB/HBP/BIP)
+    is_woba_pa = df["woba_denom"] == 1
+    df["xwoba_val"] = np.where(
+        is_woba_pa,
+        np.where(
+            df["is_bip"] & df["estimated_woba_using_speedangle"].notna(),
+            df["estimated_woba_using_speedangle"],
+            df["woba_value"],
+        ),
+        np.nan,
+    )
 
     # Previous pitch context within the same at-bat
     ab_grp = df.groupby(["game_pk", "at_bat_number"])
@@ -299,10 +329,15 @@ def enrich_statcast_df(df: pd.DataFrame, keep_sort_ids: bool = False) -> pd.Data
     for fcol in (
         "plate_x", "plate_z", "sz_top", "sz_bot",
         "launch_speed", "launch_angle", "estimated_ba_using_speedangle",
-        "pitcher_rv", "launch_speed_angle",
+        "estimated_woba_using_speedangle", "estimated_slg_using_speedangle",
+        "woba_value", "xwoba_val",
+        "pitcher_rv", "pitcher_xrv", "launch_speed_angle",
     ):
         if fcol in df.columns:
             df[fcol] = df[fcol].astype(np.float32)
+
+    if "woba_denom" in df.columns:
+        df["woba_denom"] = df["woba_denom"].fillna(0).astype(np.int8)
 
     for icol in ("balls", "strikes", "outs_when_up", "pitch_number"):
         if icol in df.columns:
@@ -315,7 +350,7 @@ def enrich_statcast_df(df: pd.DataFrame, keep_sort_ids: bool = False) -> pd.Data
         drop_unused = [
             "player_name", "pitch_type", "game_type", "game_year",
             "inning_topbot", "home_team", "away_team", "on_1b", "on_2b", "on_3b",
-            "delta_run_exp", "estimated_woba_using_speedangle", "hit_distance_sc",
+            "delta_run_exp", "hit_distance_sc",
             "inning", "game_date", "game_pk", "at_bat_number",
         ]
         drop_present = [c for c in drop_unused if c in df.columns]
@@ -356,7 +391,33 @@ def load_pitcher_data(
             .iloc[0]["key_mlbam"]
         )
 
-    df = statcast_pitcher(start_dt, end_dt, player_id=mlbam_id)
+    # Fetch direct Savant CSV per calendar year with usecols to skip ~80 unused columns (~100 MB peak savings)
+    p_frames: list[pd.DataFrame] = []
+    start_yr = int(start_dt[:4])
+    end_yr = int(end_dt[:4])
+    for yr in range(start_yr, end_yr + 1):
+        d1 = max(start_dt, f"{yr}-01-01")
+        d2 = min(end_dt, f"{yr}-12-31")
+        if d1 > d2:
+            continue
+        url = (
+            "https://baseballsavant.mlb.com/statcast_search/csv"
+            f"?all=true&hfPT=&hfAB=&hfBBT=&hfPR=&hfZ=&stadium=&hfBBL=&hfNewZones=&hfGT=R%7CPO%7CS%7C="
+            f"&hfSea=&hfSit=&player_type=pitcher&hfOuts=&opponent=&pitcher_throws=&batter_stands="
+            f"&hfSA=&game_date_gt={d1}&game_date_lt={d2}&pitchers_lookup%5B%5D={mlbam_id}"
+            f"&team=&position=&hfRO=&home_road=&hfFlag=&metric_1=&hfInn=&min_pitches=0"
+            f"&min_results=0&group_by=name&sort_col=pitches&player_event_sort=h_launch_speed"
+            f"&sort_order=desc&min_abs=0&type=details&"
+        )
+        chunk = fetch_savant_csv(url, timeout=45, usecols=SAVANT_STATCAST_COLS)
+        if not chunk.empty:
+            p_frames.append(chunk)
+
+    if p_frames:
+        df = pd.concat(p_frames, ignore_index=True)
+        del p_frames
+    else:
+        df = statcast_pitcher(start_dt, end_dt, player_id=mlbam_id)
     if df.empty:
         return df
     out = enrich_statcast_df(df)
@@ -435,11 +496,46 @@ def load_team_benchmark_bundle(team_code: str, years_tuple: tuple[int, ...]) -> 
     return bundle
 
 
+def _read_parquet_low_mem(path: Path, available_seasons: set[int]) -> pd.DataFrame:
+    """Read a Parquet file one row group at a time without multi-threaded Arrow peak-RAM spikes."""
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path)
+    season_idx = pf.schema_arrow.get_field_index("season")
+    min_req = min(available_seasons)
+    max_req = max(available_seasons)
+    parts: list[pd.DataFrame] = []
+
+    for rg_i in range(pf.num_row_groups):
+        if season_idx >= 0:
+            col_meta = pf.metadata.row_group(rg_i).column(season_idx)
+            stats = col_meta.statistics if col_meta is not None else None
+            if stats is not None and stats.has_min_max:
+                if stats.max < min_req or stats.min > max_req:
+                    continue
+        rg_tbl = pf.read_row_group(rg_i, use_threads=False)
+        rg_df = rg_tbl.to_pandas(self_destruct=True, split_blocks=True)
+        del rg_tbl
+        if "season" in rg_df.columns:
+            rg_df = rg_df[rg_df["season"].isin(available_seasons)]
+        if not rg_df.empty:
+            parts.append(rg_df)
+
+    del pf
+    if not parts:
+        return pd.DataFrame()
+    if len(parts) == 1:
+        return parts[0].reset_index(drop=True)
+    return pd.concat(parts, ignore_index=True)
+
+
 def _load_league_parquet_bundle_impl(
     years_tuple: tuple[int, ...],
     data_dir: str | Path | None = None,
 ) -> dict:
-    """Load pre-aggregated full-league Parquet tables with season filter pushdown."""
+    """Load pre-aggregated full-league Parquet tables with low-memory row-group pushdown."""
+    import pyarrow.parquet as pq
+
     base_dir = Path(data_dir) if data_dir is not None else LEAGUE_DATA_DIR
     req_paths = {k: base_dir / fname for k, fname in LEAGUE_PARQUET_FILES.items()}
     missing_files = [p.name for p in req_paths.values() if not p.exists()]
@@ -462,8 +558,12 @@ def _load_league_parquet_bundle_impl(
         return empty_result
 
     try:
-        season_col_df = pd.read_parquet(req_paths["count_outcomes"], columns=["season"])
-        all_built_seasons = sorted(int(s) for s in season_col_df["season"].dropna().unique().tolist())
+        season_tbl = pq.read_table(req_paths["count_outcomes"], columns=["season"], use_threads=False)
+        season_col_s = season_tbl.to_pandas(self_destruct=True)["season"]
+        del season_tbl
+        all_built_seasons = sorted(int(s) for s in season_col_s.dropna().unique().tolist())
+        del season_col_s
+        _release_memory()
     except Exception:
         return empty_result
 
@@ -476,7 +576,7 @@ def _load_league_parquet_bundle_impl(
         empty_result["missing_seasons"] = missing_seasons
         return empty_result
 
-    filters = [("season", "in", available_seasons)]
+    avail_set = set(available_seasons)
     bundle: dict = {
         "has_data": True,
         "all_built_seasons": all_built_seasons,
@@ -488,17 +588,17 @@ def _load_league_parquet_bundle_impl(
 
     for key, path in req_paths.items():
         try:
-            bundle[key] = pd.read_parquet(path, filters=filters)
+            bundle[key] = _read_parquet_low_mem(path, avail_set)
+            _release_memory()
         except Exception:
             bundle["has_data"] = False
             bundle["missing_files"].append(path.name)
             return empty_result
 
-    _release_memory()
     return bundle
 
 
-@st.cache_data(show_spinner=False, ttl=3600, max_entries=4)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=2)
 def load_league_parquet_bundle(
     years_tuple: tuple[int, ...],
     data_dir: str | None = None,

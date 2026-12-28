@@ -15,6 +15,7 @@ from src.data_loaders import (
     load_team_benchmark_bundle,
     load_team_pitching_data,
 )
+from src.glossary import open_dugout_translator_dialog, render_glossary_content
 from views.coach_vs_model import render_coach_vs_model_tab
 from views.count_outcomes import render_count_outcomes_tab
 from views.optimal_call import render_optimal_call_tab
@@ -42,20 +43,34 @@ with st.expander("📖 How to Use This Tool (Quick Guide)", expanded=False):
 
         **2. Comparison Benchmark (Sidebar Selector):** Compare any pitcher or team against **MLB League Average** (instant Parquet baselines), any **Specific MLB Team** pitching staff (e.g., `LAD Staff`), or select **Off**. Active benchmarks drive KPI deltas, dashed reference curves, pitch usage markers, and pinned benchmark rows across all 5 tabs.
 
-        **3. Tab 1 — Sequencing Lab:** See what a pitcher, team, or MLB throws in any count, base state, or after a specific previous pitch & height — plus **Whiff%**, **BA**, and **Ball-in-Play Exit Data**.
+        **3. Tab 1 — Sequencing Lab:** See what a pitcher, team, or MLB throws in any count, base state, or after a specific previous pitch & height — plus **Whiff%**, **In-Play%**, **BA**, **xwOBA**, **xwOBAcon**, **xRV/100**, and **Ball-in-Play Exit Data**.
 
-        **4. Tab 2 — Count Outcomes (BA / Outs):** Exact BA, OBP, SLG, K%, BB%, and pitch usage across all 12 ending counts (`0-0` to `3-2`), with a **dashed benchmark BA line per count** and **Diff vs. Benchmark (%)** toggle.
+        **4. Tab 2 — Count Outcomes (BA / Outs):** Exact `BA`, `OBP`, `SLG`, `K%`, `BB%`, plus the full **Count × Pitch Funnel Matrix** (`Thrown%`, `Swing%`, `CS%`, `In-Play%`, `Whiff/Swing%`, `BA`, `xwOBAcon`, `xRV/100`) and single-count decision-to-damage drill-down.
 
-        **5. Tab 3 — Optimal Pitch Call (v2 Statcast Matchup):** Blend Empirical Bayes Runs Saved / 100 pitches with live Baseball Savant batter profiles and K-Means archetypes alongside benchmark **RV/100, CSW%, and Whiff%** context.
+        **5. Tab 3 — Optimal Pitch Call (v2 Statcast Matchup):** Blend Empirical Bayes `xRV/100` (luck-adjusted, default) or actual `RV/100` with live Baseball Savant batter profiles and K-Means archetypes alongside `In-Play%`, `Ending BA`, `CSW%`, and `Whiff%` context.
 
         **6. Tab 4 — Coach vs. Model:** Compare your pitch read against the LightGBM tendency model and see where the pitcher/team breaks benchmark probabilities.
 
-        **7. Tab 5 — Staff Leaderboard:** Compare every arm on a team staff, or toggle between **All 30 MLB Teams** and **All Qualified MLB Pitchers** in Full League mode.
+        **7. Tab 5 — Staff Leaderboard:** Compare every arm on a team staff (or all 30 MLB teams / qualified pitchers) across `BA`, `OBP`, `xwOBA`, `xRV/100`, `Runs Saved/100`, and contact quality.
         """
     )
+    if st.toggle(
+        "📖 Open Dugout Stat Translator Cheat Sheet (All Stats & Pitching Scales)",
+        value=False,
+        key="quick_guide_glossary_toggle",
+    ):
+        render_glossary_content(key_prefix="qg")
 
-# --- Sidebar: Scope, Pitcher/Team, Season & Benchmark Selector ---
+# --- Sidebar: Dugout Stat Translator, Scope, Pitcher/Team, Season & Benchmark Selector ---
 with st.sidebar:
+    if st.button(
+        "📖 Dugout Stat Translator",
+        width="stretch",
+        key="sidebar_glossary_btn",
+        help="Open plain-English dugout definitions & pitching scales without losing your current filters.",
+    ):
+        open_dugout_translator_dialog()
+    st.divider()
     st.header("1. Choose Scope")
     scope_mode = st.radio(
         "Analyze:",

@@ -18,6 +18,7 @@ from src.constants import (
     fmt_pct_already100,
 )
 from src.data_loaders import load_statcast_batter_profiles
+from src.glossary import build_dataframe_column_config, col_tip
 from src.metrics import (
     compute_league_pitch_benchmarks_for_opt,
     compute_optimal_pitch_call_v2,
@@ -40,8 +41,8 @@ def render_optimal_call_tab(
 ) -> None:
     st.subheader(f"Optimal Pitch Call (v2 Real Statcast Matchup) — {entity_label}")
     st.caption(
-        "Blends the pitcher or staff's Empirical Bayes-shrunk Runs Saved / 100 pitches with live Baseball Savant "
-        "batter pitch-type performance and K-Means plate-discipline archetypes."
+        "Blends the pitcher or staff's Empirical Bayes-shrunk Expected Runs Saved (`xRV/100`, luck-adjusted) or actual `RV/100` "
+        "with live Baseball Savant batter pitch-type performance and K-Means plate-discipline archetypes."
     )
 
     statcast_bundle = load_statcast_batter_profiles(tuple(years_list))
@@ -98,13 +99,13 @@ def render_optimal_call_tab(
             )
 
             sc1, sc2, sc3, sc4, sc5, sc6, sc7 = st.columns(7)
-            sc1.metric("xwOBA", fmt_avg(selected_batter_row["xwoba"]))
-            sc2.metric("Chase%", fmt_pct_already100(selected_batter_row["oz_swing_percent"]))
-            sc3.metric("Whiff%", fmt_pct_already100(selected_batter_row["whiff_percent"]))
-            sc4.metric("BB%", fmt_pct_already100(selected_batter_row["bb_percent"]))
-            sc5.metric("vs Fastball", f"{selected_batter_row['fb_rv100']:+.1f}", help="Batter Run Value / 100 pitches (+ = crushes, - = struggles)")
-            sc6.metric("vs Breaking", f"{selected_batter_row['brk_rv100']:+.1f}", help="Batter Run Value / 100 pitches (+ = crushes, - = struggles)")
-            sc7.metric("vs Offspeed", f"{selected_batter_row['off_rv100']:+.1f}", help="Batter Run Value / 100 pitches (+ = crushes, - = struggles)")
+            sc1.metric("xwOBA", fmt_avg(selected_batter_row["xwoba"]), help=col_tip("xwOBA"))
+            sc2.metric("Chase%", fmt_pct_already100(selected_batter_row["oz_swing_percent"]), help=col_tip("Chase%"))
+            sc3.metric("Whiff%", fmt_pct_already100(selected_batter_row["whiff_percent"]), help=col_tip("Whiff%"))
+            sc4.metric("BB%", fmt_pct_already100(selected_batter_row["bb_percent"]), help=col_tip("BB%"))
+            sc5.metric("vs Fastball", f"{selected_batter_row['fb_rv100']:+.1f}", help=col_tip("vs Fastball"))
+            sc6.metric("vs Breaking", f"{selected_batter_row['brk_rv100']:+.1f}", help=col_tip("vs Breaking"))
+            sc7.metric("vs Offspeed", f"{selected_batter_row['off_rv100']:+.1f}", help=col_tip("vs Offspeed"))
         else:
             arch_options = cs_df["Archetype"].tolist() + ["League Average / Neutral"]
             selected_archetype = m_col2.selectbox(
@@ -120,19 +121,29 @@ def render_optimal_call_tab(
                     f"Examples: *{arow['Example MLB Hitters']}*"
                 )
                 sc1, sc2, sc3, sc4, sc5, sc6, sc7 = st.columns(7)
-                sc1.metric("Avg xwOBA", fmt_avg(arow["xwOBA"]))
-                sc2.metric("Avg Chase%", fmt_pct_already100(arow["Chase%"]))
-                sc3.metric("Avg Whiff%", fmt_pct_already100(arow["Whiff%"]))
-                sc4.metric("Avg BB%", fmt_pct_already100(arow["BB%"]))
-                sc5.metric("vs Fastball", f"{arow['vs FB (RV/100)']:+.1f}")
-                sc6.metric("vs Breaking", f"{arow['vs Brk (RV/100)']:+.1f}")
-                sc7.metric("vs Offspeed", f"{arow['vs Off (RV/100)']:+.1f}")
+                sc1.metric("Avg xwOBA", fmt_avg(arow["xwOBA"]), help=col_tip("Avg xwOBA"))
+                sc2.metric("Avg Chase%", fmt_pct_already100(arow["Chase%"]), help=col_tip("Avg Chase%"))
+                sc3.metric("Avg Whiff%", fmt_pct_already100(arow["Whiff%"]), help=col_tip("Avg Whiff%"))
+                sc4.metric("Avg BB%", fmt_pct_already100(arow["BB%"]), help=col_tip("BB%"))
+                sc5.metric("vs Fastball", f"{arow['vs FB (RV/100)']:+.1f}", help=col_tip("vs Fastball"))
+                sc6.metric("vs Breaking", f"{arow['vs Brk (RV/100)']:+.1f}", help=col_tip("vs Breaking"))
+                sc7.metric("vs Offspeed", f"{arow['vs Off (RV/100)']:+.1f}", help=col_tip("vs Offspeed"))
 
     default_hand_idx = 0
     if not is_full_league and not df.empty and matchup_mode == "Specific MLB Hitter" and selected_batter_row is not None:
         bvp_hand = df[df["batter"] == int(selected_batter_row["player_id"])]["stand"].dropna()
         if not bvp_hand.empty and bvp_hand.mode().iloc[0] == "L":
             default_hand_idx = 1
+
+    score_basis = st.radio(
+        "Score Pitch Value By:",
+        ["Expected (xRV/100 — Luck-Adjusted)", "Actual (RV/100)"],
+        index=0,
+        horizontal=True,
+        key="opt_score_basis",
+        help=col_tip("xRV/100"),
+    )
+    use_xrv = score_basis.startswith("Expected")
 
     o1, o2, o3, o4 = st.columns(4)
     opt_hand = o1.selectbox("Batter Hand (Platoon Split)", ["R", "L", "All"], index=default_hand_idx, key="opt_hand")
@@ -154,6 +165,7 @@ def render_optimal_call_tab(
             statcast_bundle=statcast_bundle,
             staff_role_filter=staff_role_filter,
             staff_hand_filter=staff_hand_filter,
+            use_xrv=use_xrv,
         )
     else:
         opt_df = compute_optimal_pitch_call_v2(
@@ -166,6 +178,7 @@ def render_optimal_call_tab(
             selected_batter_row=selected_batter_row,
             selected_archetype=selected_archetype,
             statcast_bundle=statcast_bundle,
+            use_xrv=use_xrv,
         )
 
     if opt_df.empty:
@@ -206,21 +219,32 @@ def render_optimal_call_tab(
         call_str += f"  /  Counter: {second['Pitch']} ({second['Optimal Mix %']:.0f}%)"
 
     st.success(
-        f"**Recommended Call ({opt_balls}-{opt_strikes} vs {target_label} | {opt_hand}HB Split):**  \n"
+        f"**Recommended Call ({opt_balls}-{opt_strikes} vs {target_label} | {opt_hand}HB Split | "
+        f"{'xRV/100' if use_xrv else 'Actual RV/100'}):**  \n"
         f"**Primary:** {call_str} — **Best Historical Target:** `{top['Best Target']}`"
     )
 
-    k1, k2, k3, k4 = st.columns([0.92, 1.08, 0.85, 1.45])
-    k1.metric("Recommended Mix (#1)", f"{top['Optimal Mix %']:.1f}%", f"{top['Gap (Opt - Act)']:+.1f}% vs Actual")
-    if show_mlb_cmp and pd.notna(top.get("MLB RV/100")):
+    active_p_col = "Pitcher xRV/100" if use_xrv else "Pitcher RV/100"
+    active_b_col = "MLB xRV/100" if use_xrv else "MLB RV/100"
+    active_lbl = "Pitcher Baseline (xRV/100)" if use_xrv else "Pitcher Baseline (RV/100)"
+
+    # Balanced widths so "Statcast Matchup Edge" never truncates at 1280px
+    k1, k2, k3, k4 = st.columns([0.98, 1.16, 1.10, 1.02])
+    k1.metric(
+        "Recommended Mix (#1)",
+        f"{top['Optimal Mix %']:.1f}%",
+        f"{top['Gap (Opt - Act)']:+.1f}% vs Actual",
+        help=col_tip("Recommended Mix (#1)"),
+    )
+    if show_mlb_cmp and pd.notna(top.get(active_b_col)):
         rv_d, rv_c = fmt_delta_vs_mlb(
-            top["Pitcher RV/100"], top["MLB RV/100"], kind="num", decimals=2, higher_is_better=True, bench_label=bench_label
+            top[active_p_col], top[active_b_col], kind="num", decimals=2, higher_is_better=True, bench_label=bench_label
         )
-        k2.metric("Staff/Pitcher Baseline (RV/100)", f"{top['Pitcher RV/100']:+.2f}", delta=rv_d, delta_color=rv_c)
+        k2.metric(active_lbl, f"{top[active_p_col]:+.2f}", delta=rv_d, delta_color=rv_c, help=col_tip(active_lbl))
     else:
-        k2.metric("Staff/Pitcher Baseline (RV/100)", f"{top['Pitcher RV/100']:+.2f}")
-    k3.metric("Statcast Matchup Edge", f"{top['Matchup Edge']:+.2f}", help="Positive = batter struggles vs. this pitch; negative = batter hits it well")
-    k4.metric("Best Historical Target", top["Best Target"])
+        k2.metric(active_lbl, f"{top[active_p_col]:+.2f}", help=col_tip(active_lbl))
+    k3.metric("Statcast Matchup Edge", f"{top['Matchup Edge']:+.2f}", help=col_tip("Statcast Matchup Edge"))
+    k4.metric("Best Historical Target", top["Best Target"], help=col_tip("Best Historical Target"))
 
     oc_left, oc_right = st.columns(2)
     with oc_left:
@@ -344,11 +368,15 @@ def render_optimal_call_tab(
         "Optimal Mix %": opt_df["Optimal Mix %"].map(lambda x: f"{x:.1f}%"),
         "Actual Usage %": opt_df["Actual Usage %"].map(lambda x: f"{x:.1f}%"),
         "Gap": opt_df["Gap (Opt - Act)"].map(lambda x: f"{x:+.1f}%"),
+        "Pitcher xRV/100": opt_df["Pitcher xRV/100"].map(lambda x: f"{x:+.2f}"),
         "Pitcher RV/100": opt_df["Pitcher RV/100"].map(lambda x: f"{x:+.2f}"),
     }
     if show_mlb_cmp:
-        table_cols[f"{bench_label} RV/100"] = opt_df["MLB RV/100"].map(lambda x: f"{x:+.2f}" if pd.notna(x) else "---")
-        table_cols[f"RV Edge vs. {bench_label}"] = (opt_df["Pitcher RV/100"] - opt_df["MLB RV/100"]).map(
+        bench_tag = "xRV/100" if use_xrv else "RV/100"
+        table_cols[f"{bench_label} {bench_tag}"] = opt_df[active_b_col].map(
+            lambda x: f"{x:+.2f}" if pd.notna(x) else "---"
+        )
+        table_cols[f"{bench_tag} Edge vs. {bench_label}"] = (opt_df[active_p_col] - opt_df[active_b_col]).map(
             lambda x: f"{x:+.2f}" if pd.notna(x) else "---"
         )
     table_cols["CSW%"] = opt_df["CSW%"].apply(fmt_pct)
@@ -358,6 +386,8 @@ def render_optimal_call_tab(
     if show_mlb_cmp:
         table_cols[f"{bench_label} Whiff%"] = opt_df["MLB Whiff%"].apply(fmt_pct)
     table_cols.update({
+        "In-Play%": opt_df["In-Play%"].apply(fmt_pct),
+        "Ending BA": opt_df["Ending BA"].apply(fmt_avg),
         "Hitter vs Pitch (RV/100)": opt_df["Hitter Raw RV/100"].map(lambda x: f"{x:+.2f}" if pd.notna(x) else "---"),
         "Matchup Edge": opt_df["Matchup Edge"].map(lambda x: f"{x:+.2f}"),
         "Best Target": opt_df["Best Target"],
@@ -365,7 +395,13 @@ def render_optimal_call_tab(
         "Hitter Whiff%": opt_df["Hitter Whiff%"].apply(fmt_pct_already100),
     })
 
-    st.dataframe(pd.DataFrame(table_cols), width="stretch", hide_index=True)
+    opt_tbl_df = pd.DataFrame(table_cols)
+    st.dataframe(
+        opt_tbl_df,
+        width="stretch",
+        hide_index=True,
+        column_config=build_dataframe_column_config(opt_tbl_df.columns),
+    )
 
     if statcast_bundle is not None:
         with st.expander("🔍 Explore All 5 Data-Driven MLB Hitter Archetypes (K-Means Clusters)", expanded=False):
@@ -375,7 +411,12 @@ def render_optimal_call_tab(
             cs_disp["xwOBA"] = cs_disp["xwOBA"].apply(fmt_avg)
             for col_rv in ("vs FB (RV/100)", "vs Brk (RV/100)", "vs Off (RV/100)"):
                 cs_disp[col_rv] = cs_disp[col_rv].map(lambda x: f"{x:+.2f}" if pd.notna(x) else "---")
-            st.dataframe(cs_disp, width="stretch", hide_index=True)
+            st.dataframe(
+                cs_disp,
+                width="stretch",
+                hide_index=True,
+                column_config=build_dataframe_column_config(cs_disp.columns),
+            )
             st.caption(
                 "Clustered via K-Means on standardized Baseball Savant Chase%, Whiff%, Zone-Whiff%, BB%, Barrel%, "
                 "and Fastball/Breaking/Offspeed Run Values across all qualified MLB hitters in the selected Data Window."

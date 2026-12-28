@@ -22,6 +22,12 @@ from src.constants import (
     ui_runners_to_buckets,
 )
 from src.data_loaders import _load_league_parquet_bundle_impl, enrich_statcast_df
+from src.glossary import (
+    GLOSSARY_CATEGORIES,
+    GLOSSARY_ENTRIES,
+    TAKE_TRAP_CALLOUT_MD,
+    col_tip,
+)
 from src.metrics import (
     build_benchmark_tables_from_pitch_df,
     compute_leaderboard_league_avg_row,
@@ -33,6 +39,7 @@ from src.metrics import (
     reaggregate_sequencing,
     summarize_bip_data,
     summarize_pa_group,
+    summarize_pitch_group,
 )
 
 
@@ -43,6 +50,18 @@ def _make_synthetic_raw_statcast(season: int, n_games: int = 2) -> pd.DataFrame:
         ("Slider", "SL"),
         ("Changeup", "CH"),
     ]
+    woba_map = {
+        "strikeout": 0.0,
+        "walk": 0.69,
+        "hit_by_pitch": 0.72,
+        "single": 0.88,
+        "double": 1.24,
+        "triple": 1.56,
+        "home_run": 2.00,
+        "field_out": 0.0,
+        "grounded_into_double_play": 0.0,
+        "sac_fly": 0.0,
+    }
     for g in range(n_games):
         game_pk = season * 1000 + g
         gdate = f"{season}-04-0{g + 1}"
@@ -66,16 +85,29 @@ def _make_synthetic_raw_statcast(season: int, n_games: int = 2) -> pd.DataFrame:
             for pn in (1, 2):
                 p_name, p_code = p_types[(ab + pn) % len(p_types)]
                 is_end = pn == 2
+                woba_val = np.nan
+                woba_den = 0.0
+                xwoba = np.nan
+                xslg = np.nan
                 if not is_end:
-                    desc = "swinging_strike" if pn == 1 and ab % 2 == 0 else "called_strike"
+                    if ab % 3 == 0:
+                        desc = "foul"
+                        dre = -0.02
+                    elif ab % 2 == 0:
+                        desc = "swinging_strike"
+                        dre = -0.05
+                    else:
+                        desc = "called_strike" if ab % 5 != 1 else "ball"
+                        dre = -0.03 if desc == "called_strike" else 0.04
                     ev = np.nan
                     ls = np.nan
                     la = np.nan
                     lsa = np.nan
                     xba = np.nan
                     bb_type = np.nan
-                    dre = -0.05 if desc == "swinging_strike" else -0.03
                 else:
+                    woba_val = woba_map.get(end_ev, 0.0)
+                    woba_den = 1.0
                     if end_ev == "strikeout":
                         desc = "swinging_strike"
                         ls = la = lsa = xba = np.nan
@@ -97,6 +129,8 @@ def _make_synthetic_raw_statcast(season: int, n_games: int = 2) -> pd.DataFrame:
                         la = 26.0 if end_ev == "home_run" else (12.0 if end_ev == "single" else 4.0)
                         lsa = 6.0 if end_ev == "home_run" else 3.0
                         xba = 0.85 if end_ev == "home_run" else (0.21 if end_ev == "field_out" else 0.55)
+                        xwoba = 1.65 if end_ev == "home_run" else (0.19 if end_ev in ("field_out", "grounded_into_double_play") else 0.62)
+                        xslg = 2.60 if end_ev == "home_run" else (0.25 if end_ev == "field_out" else 0.90)
                         bb_type = "fly_ball" if end_ev in ("home_run", "sac_fly") else ("line_drive" if end_ev == "double" else "ground_ball")
                         dre = 1.40 if end_ev == "home_run" else (-0.22 if end_ev in ("field_out", "grounded_into_double_play") else 0.45)
 
@@ -134,6 +168,10 @@ def _make_synthetic_raw_statcast(season: int, n_games: int = 2) -> pd.DataFrame:
                     "launch_speed": ls,
                     "launch_angle": la,
                     "estimated_ba_using_speedangle": xba,
+                    "estimated_woba_using_speedangle": xwoba,
+                    "estimated_slg_using_speedangle": xslg,
+                    "woba_value": woba_val,
+                    "woba_denom": woba_den,
                     "launch_speed_angle": lsa,
                     "bb_type": bb_type,
                 })
@@ -349,4 +387,133 @@ def test_specific_team_benchmark_bundle():
         runners="RISP (2nd/3rd)",
     )
     assert not opt_b.empty
-    assert {"Pitch", "MLB RV/100", "MLB CSW%", "MLB Whiff%", "MLB Usage%"}.issubset(opt_b.columns)
+    assert {"Pitch", "MLB xRV/100", "MLB RV/100", "MLB In-Play%", "MLB CSW%", "MLB Whiff%", "MLB Usage%"}.issubset(opt_b.columns)
+
+
+def test_ninety_percent_take_500_ba_trap_scenario():
+    """90% takes (65 CS, 25 balls), 10 swings (4 whiffs, 4 fouls, 1 bloop 1B, 1 weak out) => BA=.500, xRV/100 > +1.5."""
+    specs = (
+        [("called_strike", np.nan, -0.04, np.nan, 0.0, np.nan)] * 65
+        + [("ball", np.nan, 0.03, np.nan, 0.0, np.nan)] * 25
+        + [("swinging_strike", np.nan, -0.05, np.nan, 0.0, np.nan)] * 4
+        + [("foul", np.nan, -0.03, np.nan, 0.0, np.nan)] * 4
+        + [("hit_into_play", "single", 0.45, 0.88, 1.0, 0.14)] * 1  # lucky bloop single
+        + [("hit_into_play", "field_out", -0.25, 0.00, 1.0, 0.10)] * 1  # weak groundout
+    )
+    assert len(specs) == 100
+    rows = []
+    for idx, (desc, ev, dre, wval, wden, xwcon) in enumerate(specs, start=1):
+        rows.append({
+            "game_date": "2026-05-01",
+            "game_year": 2026,
+            "game_type": "R",
+            "game_pk": 999999,
+            "at_bat_number": idx,
+            "pitch_number": 1,
+            "pitch_name": "Cutter",
+            "pitch_type": "FC",
+            "player_name": "Test, Ace",
+            "pitcher": 777777,
+            "batter": 888000 + idx,
+            "stand": "R",
+            "p_throws": "R",
+            "balls": 0,
+            "strikes": 0,
+            "outs_when_up": 0,
+            "on_1b": np.nan,
+            "on_2b": np.nan,
+            "on_3b": np.nan,
+            "inning": 1,
+            "inning_topbot": "Top",
+            "home_team": "SEA",
+            "away_team": "HOU",
+            "description": desc,
+            "events": ev,
+            "delta_run_exp": dre,
+            "plate_x": 0.72,
+            "plate_z": 2.4,
+            "sz_top": 3.5,
+            "sz_bot": 1.5,
+            "launch_speed": 69.0 if desc == "hit_into_play" else np.nan,
+            "launch_angle": 24.0 if ev == "single" else (2.0 if ev == "field_out" else np.nan),
+            "estimated_ba_using_speedangle": 0.15 if desc == "hit_into_play" else np.nan,
+            "estimated_woba_using_speedangle": xwcon,
+            "estimated_slg_using_speedangle": 0.16 if desc == "hit_into_play" else np.nan,
+            "woba_value": wval,
+            "woba_denom": wden,
+            "launch_speed_angle": 2.0 if desc == "hit_into_play" else np.nan,
+            "bb_type": "fly_ball" if ev == "single" else ("ground_ball" if ev == "field_out" else np.nan),
+        })
+
+    en = enrich_statcast_df(pd.DataFrame(rows))
+    live = summarize_pitch_group(en)
+    tables = build_season_tables(en, season=2026, sample_per_season=50)
+    co_agg = reaggregate_count_outcomes(tables["count_outcomes"])
+
+    for label, stats in (("live", live), ("parquet", co_agg)):
+        assert stats["BA"] == pytest.approx(0.500, abs=1e-6), label
+        assert stats["Take%"] == pytest.approx(0.90, abs=1e-6), label
+        assert stats["CS%"] == pytest.approx(0.65, abs=1e-6), label
+        assert stats["Ball%"] == pytest.approx(0.25, abs=1e-6), label
+        assert stats["Swing%"] == pytest.approx(0.10, abs=1e-6), label
+        assert stats["In-Play%"] == pytest.approx(0.02, abs=1e-6), label
+        assert stats["xRV/100"] > 1.5, f"{label}: expected xRV/100 > +1.5, got {stats['xRV/100']}"
+        assert stats["xRV/100"] > stats["RV/100"], f"{label}: xRV/100 should exceed raw bloop-dragged RV/100"
+
+
+def test_funnel_invariants_and_multi_season_reaggregation():
+    en_2024 = enrich_statcast_df(_make_synthetic_raw_statcast(2024, n_games=7))
+    en_2025 = enrich_statcast_df(_make_synthetic_raw_statcast(2025, n_games=7))
+    en_2026 = enrich_statcast_df(_make_synthetic_raw_statcast(2026, n_games=7))
+    combined = pd.concat([en_2024, en_2025, en_2026], ignore_index=True)
+
+    # Pitch-level invariants
+    live = summarize_pitch_group(combined)
+    assert live["Take%"] + live["Swing%"] == pytest.approx(1.0, abs=1e-6)
+    assert live["CS%"] + live["Ball%"] == pytest.approx(live["Take%"], abs=1e-6)
+    assert live["In-Play%"] == pytest.approx(live["BIP"] / live["Pitches"], abs=1e-6)
+
+    # Multi-season Parquet tables + exact parity across all 4 additive tables & benchmark builder
+    per_season = [build_season_tables(df_s, season=yr, sample_per_season=50) for yr, df_s in ((2024, en_2024), (2025, en_2025), (2026, en_2026))]
+    co_all = pd.concat([t["count_outcomes"] for t in per_season], ignore_index=True)
+    seq_all = pd.concat([t["sequencing"] for t in per_season], ignore_index=True)
+    team_all = pd.concat([t["team_staff_summary"] for t in per_season], ignore_index=True)
+    pit_all = pd.concat([t["pitcher_leaderboard"] for t in per_season], ignore_index=True)
+    bench = build_benchmark_tables_from_pitch_df(combined)
+
+    co_stats = reaggregate_count_outcomes(co_all)
+    seq_stats, _ = reaggregate_sequencing(seq_all)
+    lb_avg = compute_leaderboard_league_avg_row(team_all, is_team_mode=True)
+    pit_tbl = reaggregate_leaderboard_table(pit_all, entity_col="pitcher", min_pitches=1)
+    bench_co = reaggregate_count_outcomes(bench["count_outcomes"])
+
+    assert not pit_tbl.empty
+    assert pit_tbl["Pitches"].sum() == len(combined)
+    assert {"xwOBA", "xRV/100", "In-Play%", "BA", "OBP", "wOBA", "xwOBAcon"}.issubset(pit_tbl.columns)
+
+    for metric in ("BA", "OBP", "SLG", "Take%", "CS%", "Ball%", "Swing%", "In-Play%", "xBA", "wOBA", "xwOBA", "xwOBAcon", "RV/100", "xRV/100"):
+        assert co_stats[metric] == pytest.approx(live[metric], rel=1e-5, abs=1e-5), f"co {metric}"
+        assert seq_stats[metric] == pytest.approx(live[metric], rel=1e-5, abs=1e-5), f"seq {metric}"
+        assert lb_avg[metric] == pytest.approx(live[metric], rel=1e-5, abs=1e-5), f"team_lb {metric}"
+        assert bench_co[metric] == pytest.approx(live[metric], rel=1e-5, abs=1e-5), f"bench_co {metric}"
+
+
+def test_glossary_coverage_and_tooltips():
+    assert len(GLOSSARY_CATEGORIES) == 5
+    cats_present = {e["category"] for e in GLOSSARY_ENTRIES}
+    assert cats_present == set(GLOSSARY_CATEGORIES)
+    assert ".500" in TAKE_TRAP_CALLOUT_MD and "90%" in TAKE_TRAP_CALLOUT_MD and "xRV/100" in TAKE_TRAP_CALLOUT_MD
+
+    required_headers = [
+        "Take%", "CS%", "Ball%", "Swing%", "Whiff%", "Foul%", "CSW%", "In-Play%",
+        "Chase%", "Z-Whiff%", "K%", "BB%", "BIP", "Avg EV", "Max EV", "Avg LA",
+        "Hard-Hit%", "Barrel%", "GB%", "LD%", "BA", "OBP", "SLG", "wOBA", "xwOBA",
+        "xwOBAcon", "xBA", "BIP xBA", "RV/100", "xRV/100", "Runs Saved/100",
+        "TTO", "Optimal Mix %", "Matchup Edge", "Best Target", "Log-Loss",
+        "Pitches", "PA", "AB", "Hits", "Outs", "K", "BB", "HBP", "HR",
+        "LAD Staff xRV/100", "LAD Staff In-Play%", "xRV/100 vs. MLB Avg", "BA vs. MLB Avg",
+        "Usage vs. MLB Avg", "Whiff vs. MLB Avg",
+    ]
+    for h in required_headers:
+        tip = col_tip(h)
+        assert tip and len(tip.strip()) >= 15, f"Missing or too-short tooltip for {h!r}: {tip!r}"

@@ -28,22 +28,17 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.constants import (
     ALL_COUNTS,
-    BB_EVENTS,
-    BIP_OUT_EVENTS,
-    CANONICAL_PITCH_COLS,
-    CI_EVENTS,
-    HBP_EVENTS,
-    HIT_EVENTS,
-    K_EVENTS,
     LEAGUE_DATA_DIR,
     LEAGUE_PARQUET_FILES,
     SAVANT_HEADERS,
     SAVANT_STATCAST_COLS,
-    SF_EVENTS,
-    SH_EVENTS,
-    pitch_name_to_col,
 )
 from src.data_loaders import enrich_statcast_df
+from src.metrics import (
+    downcast_additive_table,
+    get_additive_agg_specs,
+    prepare_additive_pitch_flags,
+)
 
 SAVANT_ROW_CAP_THRESHOLD = 24000
 
@@ -81,20 +76,22 @@ def _fetch_chunk_raw(season: int, d1: date, d2: date, max_retries: int = 4) -> p
                 time.sleep(wait_s)
                 continue
             resp.raise_for_status()
-            text = resp.text.lstrip("\ufeff")
-            stripped = text.strip()
-            if not stripped:
+            raw_bytes = resp.content
+            head = raw_bytes[:128].lstrip(b"\xef\xbb\xbf \t\r\n")
+            if not head:
                 return pd.DataFrame()
-            if stripped.startswith("<"):
+            if head.startswith(b"<"):
                 wait_s = 2.0 * (2 ** attempt) + random.uniform(0.2, 1.0)
                 print(f"  [retry {attempt + 1}/{max_retries}] {d1_str}..{d2_str} HTML response, sleeping {wait_s:.1f}s", flush=True)
                 time.sleep(wait_s)
                 continue
             df_chunk = pd.read_csv(
-                io.StringIO(text),
+                io.BytesIO(raw_bytes),
                 low_memory=False,
+                encoding="utf-8-sig",
                 usecols=lambda c: str(c).strip().lstrip("\ufeff") in SAVANT_STATCAST_COLS,
             )
+            del raw_bytes
             df_chunk.columns = [str(c).strip().lstrip("\ufeff") for c in df_chunk.columns]
             return df_chunk
         except Exception as exc:
@@ -161,162 +158,24 @@ def download_season_raw(season: int, workers: int = 4, chunk_days: int = 4) -> p
     return raw
 
 
-def _prepare_event_flags(df: pd.DataFrame) -> pd.DataFrame:
-    """Attach additive numeric flags for fast vectorized groupby aggregations."""
-    ev = df["events"].astype(object).fillna("")
-    is_1b = (ev == "single").astype(np.int32)
-    is_2b = (ev == "double").astype(np.int32)
-    is_3b = (ev == "triple").astype(np.int32)
-    is_hr = (ev == "home_run").astype(np.int32)
-    is_hit = is_1b + is_2b + is_3b + is_hr
-    tb = is_1b + 2 * is_2b + 3 * is_3b + 4 * is_hr
-
-    is_bb = ev.isin(BB_EVENTS).astype(np.int32)
-    is_hbp = ev.isin(HBP_EVENTS).astype(np.int32)
-    is_k = ev.isin(K_EVENTS).astype(np.int32)
-    is_sf = ev.isin(SF_EVENTS).astype(np.int32)
-    is_sh = ev.isin(SH_EVENTS).astype(np.int32)
-    is_ci = ev.isin(CI_EVENTS).astype(np.int32)
-    is_bip_out = ev.isin(BIP_OUT_EVENTS).astype(np.int32)
-    is_pa = df["is_pa_end"].astype(np.int32)
-    is_outs = is_k + is_bip_out + is_sf + is_sh
-    is_ab = (is_pa - is_bb - is_hbp - is_sf - is_sh - is_ci).clip(lower=0).astype(np.int32)
-
-    is_bip = (df["description"] == "hit_into_play").astype(np.int32)
-    ls = df["launch_speed"].astype(np.float64)
-    ev_valid = (is_bip == 1) & ls.notna()
-    la = df["launch_angle"].astype(np.float64)
-    la_valid = (is_bip == 1) & la.notna()
-    lsa = df["launch_speed_angle"]
-    lsa_valid = (is_bip == 1) & lsa.notna()
-    xba = df["estimated_ba_using_speedangle"].astype(np.float64)
-    xba_valid = (is_bip == 1) & xba.notna()
-    bbt = df["bb_type"].astype(object).fillna("")
-    bbt_valid = (is_bip == 1) & (bbt != "")
-
-    rv = df["pitcher_rv"].astype(np.float64)
-    rv_valid = rv.notna()
-
-    out = pd.DataFrame(
-        {
-            "season": df["season"].astype(np.int16),
-            "pitcher": df["pitcher"].fillna(-1).astype(np.int32),
-            "pitcher_name": df["pitcher_name"].astype(str),
-            "pitching_team": df["pitching_team"].astype(str),
-            "staff_role": df["role_code"].astype(str),
-            "p_throws": df["p_throws"].astype(str),
-            "stand": df["stand"].astype(str),
-            "base_bucket": df["base_bucket"].astype(str),
-            "count_str": df["count_str"].astype(str),
-            "count_grp": df["count_grp"].astype(str),
-            "prev_pitch": df["prev_pitch"].astype(str),
-            "prev_height": df["prev_height"].astype(str),
-            "prev_result": df["prev_result"].astype(str),
-            "pitch_name": df["pitch_name"].astype(str),
-            "pitches": np.int32(1),
-            "pa": is_pa,
-            "ab": is_ab,
-            "hits": is_hit,
-            "tb": tb,
-            "outs": is_outs,
-            "k": is_k,
-            "bb": is_bb,
-            "hbp": is_hbp,
-            "hr": is_hr,
-            "sf": is_sf,
-            "swings": df["is_swing"].astype(np.int32),
-            "whiffs": df["is_whiff"].astype(np.int32),
-            "csw": df["is_csw"].astype(np.int32),
-            "in_zone_n": df["in_zone"].astype(np.int32),
-            "rv_sum": np.where(rv_valid, rv, 0.0),
-            "rv_n": rv_valid.astype(np.int32),
-            "bip": is_bip,
-            "ev_sum": np.where(ev_valid, ls, 0.0),
-            "ev_n": ev_valid.astype(np.int32),
-            "ev_val_for_max": np.where(ev_valid, ls, np.nan),
-            "la_sum": np.where(la_valid, la, 0.0),
-            "la_n": la_valid.astype(np.int32),
-            "hard_hit_n": (ev_valid & (ls >= 95.0)).astype(np.int32),
-            "barrel_n": (lsa_valid & (lsa == 6)).astype(np.int32),
-            "barrel_n_valid": lsa_valid.astype(np.int32),
-            "xba_sum": np.where(xba_valid, xba, 0.0),
-            "xba_n": xba_valid.astype(np.int32),
-            "gb_n": (bbt_valid & (bbt == "ground_ball")).astype(np.int32),
-            "ld_n": (bbt_valid & (bbt == "line_drive")).astype(np.int32),
-            "fb_n": (bbt_valid & bbt.isin(["fly_ball", "popup"])).astype(np.int32),
-            "bb_type_n": bbt_valid.astype(np.int32),
-        },
-        index=df.index,
-    )
-    return out
-
-
 def build_season_tables(df: pd.DataFrame, season: int, sample_per_season: int = 18000) -> dict[str, pd.DataFrame]:
     """Compute the 5 compact league baseline tables for one enriched season."""
     df = df[df["count_str"].isin(ALL_COUNTS)].copy()
     df["season"] = np.int16(season)
 
-    flags = _prepare_event_flags(df)
+    flags = prepare_additive_pitch_flags(df, include_pitcher_cols=True)
+    co_spec, seq_spec, lb_spec = get_additive_agg_specs()
 
     # 1. league_count_outcomes
     co_keys = ["season", "count_str", "stand", "p_throws", "staff_role", "base_bucket", "pitch_name"]
-    co = flags.groupby(co_keys, as_index=False, observed=True).agg(
-        pitches=("pitches", "sum"),
-        pa=("pa", "sum"),
-        ab=("ab", "sum"),
-        hits=("hits", "sum"),
-        tb=("tb", "sum"),
-        outs=("outs", "sum"),
-        k=("k", "sum"),
-        bb=("bb", "sum"),
-        hbp=("hbp", "sum"),
-        hr=("hr", "sum"),
-        sf=("sf", "sum"),
-        swings=("swings", "sum"),
-        whiffs=("whiffs", "sum"),
-        csw=("csw", "sum"),
-        in_zone_n=("in_zone_n", "sum"),
-        rv_sum=("rv_sum", "sum"),
-        rv_n=("rv_n", "sum"),
-    )
-    co["rv_sum"] = co["rv_sum"].astype(np.float32)
+    co = downcast_additive_table(flags.groupby(co_keys, as_index=False, observed=True).agg(**co_spec))
 
     # 2. league_sequencing
     seq_keys = [
         "season", "count_str", "stand", "p_throws", "staff_role", "base_bucket",
         "prev_pitch", "prev_height", "prev_result", "pitch_name",
     ]
-    seq = flags.groupby(seq_keys, as_index=False, observed=True).agg(
-        pitches=("pitches", "sum"),
-        swings=("swings", "sum"),
-        whiffs=("whiffs", "sum"),
-        pa=("pa", "sum"),
-        ab=("ab", "sum"),
-        hits=("hits", "sum"),
-        bip=("bip", "sum"),
-        ev_sum=("ev_sum", "sum"),
-        ev_n=("ev_n", "sum"),
-        ev_max=("ev_val_for_max", "max"),
-        la_sum=("la_sum", "sum"),
-        la_n=("la_n", "sum"),
-        hard_hit_n=("hard_hit_n", "sum"),
-        barrel_n=("barrel_n", "sum"),
-        barrel_n_valid=("barrel_n_valid", "sum"),
-        xba_sum=("xba_sum", "sum"),
-        xba_n=("xba_n", "sum"),
-        gb_n=("gb_n", "sum"),
-        ld_n=("ld_n", "sum"),
-        fb_n=("fb_n", "sum"),
-        bb_type_n=("bb_type_n", "sum"),
-    )
-    for fc in ("ev_sum", "ev_max", "la_sum", "xba_sum"):
-        seq[fc] = seq[fc].astype(np.float32)
-    for ic in (
-        "pitches", "swings", "whiffs", "pa", "ab", "hits", "bip",
-        "ev_n", "la_n", "hard_hit_n", "barrel_n", "barrel_n_valid",
-        "xba_n", "gb_n", "ld_n", "fb_n", "bb_type_n",
-    ):
-        seq[ic] = seq[ic].astype(np.int32)
+    seq = downcast_additive_table(flags.groupby(seq_keys, as_index=False, observed=True).agg(**seq_spec))
 
     # 3. league_location_sample (stratified proportional sample, chronologically sorted)
     total_n = len(df)
@@ -368,48 +227,25 @@ def build_season_tables(df: pd.DataFrame, season: int, sample_per_season: int = 
             "target_quad": loc_raw["target_quad"].astype(str),
             "is_whiff": loc_raw["is_whiff"].astype(bool),
             "is_called_strike": loc_raw["is_called_strike"].astype(bool),
+            "is_bip": (
+                loc_raw["is_bip"].astype(bool)
+                if "is_bip" in loc_raw.columns
+                else (loc_raw["description"].astype(str) == "hit_into_play")
+            ),
             "is_csw": loc_raw["is_csw"].astype(bool),
             "pitcher_rv": loc_raw["pitcher_rv"].astype(np.float32),
+            "pitcher_xrv": (
+                loc_raw["pitcher_xrv"].astype(np.float32)
+                if "pitcher_xrv" in loc_raw.columns
+                else loc_raw["pitcher_rv"].astype(np.float32)
+            ),
             "events": loc_raw["events"].astype(object).fillna("").astype(str),
         }
     )
 
-    # Pitch-count indicator columns for exact Primary Pitch reconstruction in leaderboards
-    p_col_series = flags["pitch_name"].map(pitch_name_to_col)
-    for col_name in CANONICAL_PITCH_COLS.values():
-        flags[col_name] = (p_col_series == col_name).astype(np.int32)
-
-    lb_agg_spec = {
-        "pitches": ("pitches", "sum"),
-        "pa": ("pa", "sum"),
-        "ab": ("ab", "sum"),
-        "hits": ("hits", "sum"),
-        "tb": ("tb", "sum"),
-        "outs": ("outs", "sum"),
-        "k": ("k", "sum"),
-        "bb": ("bb", "sum"),
-        "hbp": ("hbp", "sum"),
-        "hr": ("hr", "sum"),
-        "sf": ("sf", "sum"),
-        "swings": ("swings", "sum"),
-        "whiffs": ("whiffs", "sum"),
-        "csw": ("csw", "sum"),
-        "ev_sum": ("ev_sum", "sum"),
-        "ev_n": ("ev_n", "sum"),
-        "hard_hit_n": ("hard_hit_n", "sum"),
-        "barrel_n": ("barrel_n", "sum"),
-        "barrel_n_valid": ("barrel_n_valid", "sum"),
-        "rv_sum": ("rv_sum", "sum"),
-        "rv_n": ("rv_n", "sum"),
-    }
-    for col_name in CANONICAL_PITCH_COLS.values():
-        lb_agg_spec[col_name] = (col_name, "sum")
-
     # 4. league_team_staff_summary
     team_keys = ["season", "pitching_team", "staff_role", "p_throws", "stand", "count_grp"]
-    team_sum = flags.groupby(team_keys, as_index=False, observed=True).agg(**lb_agg_spec)
-    team_sum["ev_sum"] = team_sum["ev_sum"].astype(np.float32)
-    team_sum["rv_sum"] = team_sum["rv_sum"].astype(np.float32)
+    team_sum = downcast_additive_table(flags.groupby(team_keys, as_index=False, observed=True).agg(**lb_spec))
 
     # 5. league_pitcher_leaderboard (>= 50 pitches in season)
     p_counts = flags.groupby("pitcher", observed=True)["pitches"].sum()
@@ -429,17 +265,11 @@ def build_season_tables(df: pd.DataFrame, season: int, sample_per_season: int = 
     p_flags["pitcher_name"] = p_flags["pitcher"].map(p_name_map)
 
     pit_keys = ["season", "pitcher", "pitcher_name", "pitching_team", "staff_role", "p_throws", "stand", "count_grp"]
-    pit_sum = p_flags.groupby(pit_keys, as_index=False, observed=True).agg(**lb_agg_spec)
-    pit_sum["ev_sum"] = pit_sum["ev_sum"].astype(np.float32)
-    pit_sum["rv_sum"] = pit_sum["rv_sum"].astype(np.float32)
+    pit_sum = downcast_additive_table(p_flags.groupby(pit_keys, as_index=False, observed=True).agg(**lb_spec))
 
     # Compact categorical/int dtypes before Parquet write
     for tbl in (co, seq, loc, team_sum, pit_sum):
-        for c in tbl.select_dtypes(include=["int64"]).columns:
-            if c == "pitcher":
-                tbl[c] = tbl[c].astype(np.int32)
-            else:
-                tbl[c] = tbl[c].astype(np.int32)
+        downcast_additive_table(tbl)
 
     return {
         "count_outcomes": co,
@@ -475,12 +305,20 @@ def merge_and_write_parquet(
             continue
 
         merged = pd.concat(parts, ignore_index=True)
+        if "season" in merged.columns:
+            merged = merged.sort_values("season", kind="mergesort").reset_index(drop=True)
         # Convert low-cardinality string columns to category/dictionary-friendly types
         for col in merged.select_dtypes(include=["object", "str"]).columns:
             merged[col] = merged[col].astype("category")
 
         tmp_path = output_dir / f".{fname}.tmp"
-        merged.to_parquet(tmp_path, index=False, engine="pyarrow", compression="zstd")
+        merged.to_parquet(
+            tmp_path,
+            index=False,
+            engine="pyarrow",
+            compression="zstd",
+            row_group_size=25000,
+        )
         tmp_path.replace(path)
 
         size_bytes = path.stat().st_size
