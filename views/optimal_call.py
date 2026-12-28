@@ -18,7 +18,12 @@ from src.constants import (
     fmt_pct_already100,
 )
 from src.data_loaders import load_statcast_batter_profiles
-from src.glossary import build_dataframe_column_config, col_tip
+from src.glossary import (
+    STAT_TOOLTIP_CUE,
+    build_column_config,
+    col_tip,
+    render_stat_key_popover,
+)
 from src.metrics import (
     compute_league_pitch_benchmarks_for_opt,
     compute_optimal_pitch_call_v2,
@@ -362,7 +367,8 @@ def render_optimal_call_tab(
         st.pyplot(fig_t)
         plt.close(fig_t)
 
-    st.markdown("**Full Matchup Breakdown (Pitcher/Staff Baseline + Real Statcast Hitter Vulnerability)**")
+    hdr_opt_c1, hdr_opt_c2 = st.columns([3.15, 0.85])
+    hdr_opt_c1.markdown("**Full Matchup Breakdown (Pitcher/Staff Baseline + Real Statcast Hitter Vulnerability)**")
     table_cols = {
         "Pitch": opt_df["Pitch"],
         "Optimal Mix %": opt_df["Optimal Mix %"].map(lambda x: f"{x:.1f}%"),
@@ -396,11 +402,14 @@ def render_optimal_call_tab(
     })
 
     opt_tbl_df = pd.DataFrame(table_cols)
+    with hdr_opt_c2:
+        render_stat_key_popover(opt_tbl_df.columns)
+    st.caption(STAT_TOOLTIP_CUE)
     st.dataframe(
         opt_tbl_df,
         width="stretch",
         hide_index=True,
-        column_config=build_dataframe_column_config(opt_tbl_df.columns),
+        column_config=build_column_config(opt_tbl_df.columns),
     )
 
     if statcast_bundle is not None:
@@ -411,11 +420,12 @@ def render_optimal_call_tab(
             cs_disp["xwOBA"] = cs_disp["xwOBA"].apply(fmt_avg)
             for col_rv in ("vs FB (RV/100)", "vs Brk (RV/100)", "vs Off (RV/100)"):
                 cs_disp[col_rv] = cs_disp[col_rv].map(lambda x: f"{x:+.2f}" if pd.notna(x) else "---")
+            st.caption(STAT_TOOLTIP_CUE)
             st.dataframe(
                 cs_disp,
                 width="stretch",
                 hide_index=True,
-                column_config=build_dataframe_column_config(cs_disp.columns),
+                column_config=build_column_config(cs_disp.columns),
             )
             st.caption(
                 "Clustered via K-Means on standardized Baseball Savant Chase%, Whiff%, Zone-Whiff%, BB%, Barrel%, "

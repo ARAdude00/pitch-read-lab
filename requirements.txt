@@ -8,3 +8,4 @@ lightgbm
 scikit-learn
 pyarrow
 requests
+plotly

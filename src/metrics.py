@@ -130,6 +130,7 @@ def summarize_bip_data(sub_df: pd.DataFrame) -> dict:
     if total_p == 0:
         return {
             "BIP": 0, "Tracked_BIP": 0, "In-Play%": np.nan,
+            "HardHit_N": 0, "Has_HardHit": True,
             "Avg_EV": np.nan, "Max_EV": np.nan,
             "Avg_LA": np.nan, "HardHit%": np.nan, "Barrel%": np.nan,
             "BIP_xBA": np.nan, "xBA": np.nan, "xwOBAcon": np.nan,
@@ -141,6 +142,7 @@ def summarize_bip_data(sub_df: pd.DataFrame) -> dict:
     if bip_n == 0:
         return {
             "BIP": 0, "Tracked_BIP": 0, "In-Play%": in_play_pct,
+            "HardHit_N": 0, "Has_HardHit": True,
             "Avg_EV": np.nan, "Max_EV": np.nan,
             "Avg_LA": np.nan, "HardHit%": np.nan, "Barrel%": np.nan,
             "BIP_xBA": np.nan, "xBA": np.nan, "xwOBAcon": np.nan,
@@ -158,11 +160,14 @@ def summarize_bip_data(sub_df: pd.DataFrame) -> dict:
     barrel_series = pd.to_numeric(bip["launch_speed_angle"], errors="coerce").dropna()
     bb_series = bip["bb_type"].dropna()
     xba_val = float(xba_series.mean()) if len(xba_series) > 0 else np.nan
+    hard_hit_n = int((ev_series >= 95.0).sum())
 
     return {
         "BIP": bip_n,
         "Tracked_BIP": len(ev_series),
         "In-Play%": in_play_pct,
+        "HardHit_N": hard_hit_n,
+        "Has_HardHit": True,
         "Avg_EV": float(ev_series.mean()) if len(ev_series) > 0 else np.nan,
         "Max_EV": float(ev_series.max()) if len(ev_series) > 0 else np.nan,
         "Avg_LA": float(la_series.mean()) if len(la_series) > 0 else np.nan,
@@ -186,8 +191,10 @@ def summarize_pitch_group(sub_df: pd.DataFrame) -> dict:
         return {
             "Pitches": 0, "Takes": 0, "CalledStrikes": 0, "BallsThrown": 0,
             "Swings": 0, "Whiffs": 0, "Fouls": 0, "CSW": 0, "InZone": 0,
-            "Take%": np.nan, "CS%": np.nan, "Ball%": np.nan, "Swing%": np.nan,
-            "Whiff%": np.nan, "Whiff/Swing%": np.nan, "Foul%": np.nan,
+            "Strike_N": 0, "WeakContact_N": 0,
+            "Take%": np.nan, "CS%": np.nan, "Called Strike%": np.nan,
+            "Ball%": np.nan, "Strike%": np.nan, "Swing%": np.nan,
+            "Whiff%": np.nan, "Whiff/Swing%": np.nan, "Whiff% (All)": np.nan, "Foul%": np.nan,
             "CSW%": np.nan, "Zone%": np.nan,
             "RV100": np.nan, "RV/100": np.nan, "xRV100": np.nan, "xRV/100": np.nan,
             **pa_st,
@@ -210,6 +217,8 @@ def summarize_pitch_group(sub_df: pd.DataFrame) -> dict:
     )
     csw = int(sub_df["is_csw"].sum()) if "is_csw" in sub_df.columns else (whiffs + called_strikes)
     in_zone_n = int(sub_df["in_zone"].sum()) if "in_zone" in sub_df.columns else 0
+    strike_n = called_strikes + whiffs + fouls + bip_st["BIP"]
+    weak_contact_n = max(0, bip_st["BIP"] - bip_st["HardHit_N"])
 
     rv_s = pd.to_numeric(sub_df["pitcher_rv"], errors="coerce").dropna() if "pitcher_rv" in sub_df.columns else pd.Series(dtype=float)
     xrv_s = (
@@ -220,6 +229,7 @@ def summarize_pitch_group(sub_df: pd.DataFrame) -> dict:
     rv100 = float(rv_s.mean() * 100.0) if len(rv_s) > 0 else np.nan
     xrv100 = float(xrv_s.mean() * 100.0) if len(xrv_s) > 0 else np.nan
     whiff_rate = (whiffs / swings) if swings > 0 else np.nan
+    cs_pct = called_strikes / pitches
 
     return {
         **pa_st,
@@ -233,12 +243,17 @@ def summarize_pitch_group(sub_df: pd.DataFrame) -> dict:
         "Fouls": fouls,
         "CSW": csw,
         "InZone": in_zone_n,
+        "Strike_N": strike_n,
+        "WeakContact_N": weak_contact_n,
         "Take%": takes / pitches,
-        "CS%": called_strikes / pitches,
+        "CS%": cs_pct,
+        "Called Strike%": cs_pct,
         "Ball%": balls_thrown / pitches,
+        "Strike%": strike_n / pitches,
         "Swing%": swings / pitches,
         "Whiff%": whiff_rate,
         "Whiff/Swing%": whiff_rate,
+        "Whiff% (All)": whiffs / pitches,
         "Foul%": fouls / pitches,
         "CSW%": csw / pitches,
         "Zone%": in_zone_n / pitches,
@@ -309,13 +324,18 @@ def reaggregate_count_outcomes(co_df: pd.DataFrame) -> dict:
             "BIP_Outs": 0, "BB": 0, "HBP": 0, "HR": 0, "SF": 0,
             "Takes": 0, "CalledStrikes": 0, "BallsThrown": 0, "Swings": 0, "Whiffs": 0,
             "Fouls": 0, "BIP": 0, "CSW": 0, "InZone": 0,
-            "Take%": np.nan, "CS%": np.nan, "Ball%": np.nan, "Swing%": np.nan,
-            "Whiff%": np.nan, "Whiff/Swing%": np.nan, "Foul%": np.nan, "In-Play%": np.nan,
+            "HardHit_N": 0, "Has_HardHit": False, "WeakContact_N": 0, "Strike_N": 0,
+            "Take%": np.nan, "CS%": np.nan, "Called Strike%": np.nan,
+            "Ball%": np.nan, "Strike%": np.nan, "Swing%": np.nan,
+            "Whiff%": np.nan, "Whiff/Swing%": np.nan, "Whiff% (All)": np.nan,
+            "Foul%": np.nan, "In-Play%": np.nan,
             "CSW%": np.nan, "Zone%": np.nan,
             "BA": np.nan, "OBP": np.nan, "SLG": np.nan, "K%": np.nan, "BB%": np.nan,
             "BB_HBP%": np.nan, "xBA": np.nan, "BIP_xBA": np.nan,
             "wOBA": np.nan, "xwOBA": np.nan, "xwOBAcon": np.nan,
             "RV100": np.nan, "RV/100": np.nan, "xRV100": np.nan, "xRV/100": np.nan,
+            "Avg_EV": np.nan, "Max_EV": np.nan, "Avg_LA": np.nan,
+            "HardHit%": np.nan, "Barrel%": np.nan, "GB%": np.nan, "LD%": np.nan, "FB%": np.nan,
             "Top Put-Away Pitch": "---",
         }
 
@@ -336,9 +356,31 @@ def reaggregate_count_outcomes(co_df: pd.DataFrame) -> dict:
     in_zone_n = _safe_sum(co_df, "in_zone_n")
     takes = _safe_sum(co_df, "takes") if "takes" in co_df.columns else max(0, pitches - swings)
     called_strikes = _safe_sum(co_df, "called_strikes") if "called_strikes" in co_df.columns else max(0, csw - whiffs)
-    balls_thrown = _safe_sum(co_df, "balls_thrown") if "balls_thrown" in co_df.columns else max(0, takes - called_strikes)
-    fouls = _safe_sum(co_df, "fouls")
+    if "balls_thrown" in co_df.columns:
+        balls_thrown = _safe_sum(co_df, "balls_thrown")
+    elif "balls_n" in co_df.columns:
+        balls_thrown = _safe_sum(co_df, "balls_n")
+    else:
+        balls_thrown = max(0, takes - called_strikes)
+    has_fouls = "fouls" in co_df.columns
     bip = _safe_sum(co_df, "bip")
+    fouls = _safe_sum(co_df, "fouls") if has_fouls else max(0, swings - whiffs - bip)
+    has_hard_hit = "hard_hit_n" in co_df.columns
+    hard_hit_n = _safe_sum(co_df, "hard_hit_n") if has_hard_hit else None
+    weak_contact_n = max(0, bip - hard_hit_n) if has_hard_hit else bip
+    strike_n = called_strikes + whiffs + fouls + bip
+    ev_n = _safe_sum(co_df, "ev_n") if "ev_n" in co_df.columns else 0
+    ev_sum = _safe_sum(co_df, "ev_sum", as_float=True) if "ev_sum" in co_df.columns else 0.0
+    ev_max = float(co_df["ev_max"].max()) if ("ev_max" in co_df.columns and ev_n > 0) else np.nan
+    la_n = _safe_sum(co_df, "la_n") if "la_n" in co_df.columns else 0
+    la_sum = _safe_sum(co_df, "la_sum", as_float=True) if "la_sum" in co_df.columns else 0.0
+    barrel_n = _safe_sum(co_df, "barrel_n") if "barrel_n" in co_df.columns else 0
+    barrel_n_valid = _safe_sum(co_df, "barrel_n_valid") if "barrel_n_valid" in co_df.columns else 0
+    gb_n = _safe_sum(co_df, "gb_n") if "gb_n" in co_df.columns else 0
+    ld_n = _safe_sum(co_df, "ld_n") if "ld_n" in co_df.columns else 0
+    bb_type_n = _safe_sum(co_df, "bb_type_n") if "bb_type_n" in co_df.columns else 0
+    fb_n = _safe_sum(co_df, "fb_n") if "fb_n" in co_df.columns else max(0, bb_type_n - gb_n - ld_n)
+
     woba_sum = _safe_sum(co_df, "woba_sum", as_float=True)
     woba_denom = _safe_sum(co_df, "woba_denom")
     xwoba_sum = _safe_sum(co_df, "xwoba_sum", as_float=True)
@@ -360,6 +402,7 @@ def reaggregate_count_outcomes(co_df: pd.DataFrame) -> dict:
             top_pitch = f"{by_p.index[0]} ({int(by_p.iloc[0]):,} outs)"
 
     whiff_rate = (whiffs / swings) if swings > 0 else np.nan
+    cs_pct = (called_strikes / pitches) if pitches > 0 else np.nan
     xba_val = (xba_sum / xba_n) if xba_n > 0 else np.nan
     rv100 = (rv_sum / rv_n * 100.0) if rv_n > 0 else np.nan
     xrv100 = (xrv_sum / xrv_n * 100.0) if xrv_n > 0 else np.nan
@@ -386,13 +429,20 @@ def reaggregate_count_outcomes(co_df: pd.DataFrame) -> dict:
         "BIP": bip,
         "CSW": csw,
         "InZone": in_zone_n,
+        "HardHit_N": hard_hit_n,
+        "Has_HardHit": has_hard_hit,
+        "WeakContact_N": weak_contact_n,
+        "Strike_N": strike_n,
         "Take%": (takes / pitches) if pitches > 0 else np.nan,
-        "CS%": (called_strikes / pitches) if pitches > 0 else np.nan,
+        "CS%": cs_pct,
+        "Called Strike%": cs_pct,
         "Ball%": (balls_thrown / pitches) if pitches > 0 else np.nan,
+        "Strike%": (strike_n / pitches) if pitches > 0 else np.nan,
         "Swing%": (swings / pitches) if pitches > 0 else np.nan,
         "Whiff%": whiff_rate,
         "Whiff/Swing%": whiff_rate,
-        "Foul%": (fouls / pitches) if (pitches > 0 and "fouls" in co_df.columns) else np.nan,
+        "Whiff% (All)": (whiffs / pitches) if pitches > 0 else np.nan,
+        "Foul%": (fouls / pitches) if pitches > 0 else np.nan,
         "In-Play%": (bip / pitches) if (pitches > 0 and "bip" in co_df.columns) else np.nan,
         "CSW%": (csw / pitches) if pitches > 0 else np.nan,
         "Zone%": (in_zone_n / pitches) if pitches > 0 else np.nan,
@@ -411,6 +461,14 @@ def reaggregate_count_outcomes(co_df: pd.DataFrame) -> dict:
         "RV/100": rv100,
         "xRV100": xrv100,
         "xRV/100": xrv100,
+        "Avg_EV": (ev_sum / ev_n) if ev_n > 0 else np.nan,
+        "Max_EV": ev_max,
+        "Avg_LA": (la_sum / la_n) if la_n > 0 else np.nan,
+        "HardHit%": (hard_hit_n / ev_n) if (has_hard_hit and ev_n > 0) else np.nan,
+        "Barrel%": (barrel_n / barrel_n_valid) if barrel_n_valid > 0 else np.nan,
+        "GB%": (gb_n / bb_type_n) if bb_type_n > 0 else np.nan,
+        "LD%": (ld_n / bb_type_n) if bb_type_n > 0 else np.nan,
+        "FB%": (fb_n / bb_type_n) if bb_type_n > 0 else np.nan,
         "Top Put-Away Pitch": top_pitch,
     }
 
@@ -424,10 +482,16 @@ def _compute_seq_row_metrics(s: dict | pd.Series) -> dict:
     csw = int(s.get("csw", 0))
     has_cs = "called_strikes" in s
     called_strikes = int(s["called_strikes"]) if has_cs else max(0, csw - whiffs)
-    has_balls = "balls_thrown" in s
-    balls_thrown = int(s["balls_thrown"]) if has_balls else max(0, takes - called_strikes)
+    has_balls = ("balls_thrown" in s) or ("balls_n" in s)
+    if "balls_thrown" in s:
+        balls_thrown = int(s["balls_thrown"])
+    elif "balls_n" in s:
+        balls_thrown = int(s["balls_n"])
+    else:
+        balls_thrown = max(0, takes - called_strikes)
     has_fouls = "fouls" in s
-    fouls = int(s.get("fouls", 0))
+    bip = int(s.get("bip", 0))
+    fouls = int(s["fouls"]) if has_fouls else max(0, swings - whiffs - bip)
     pa = int(s.get("pa", 0))
     ab = int(s.get("ab", 0))
     hits = int(s.get("hits", 0))
@@ -438,13 +502,15 @@ def _compute_seq_row_metrics(s: dict | pd.Series) -> dict:
     hbp = int(s.get("hbp", 0))
     hr = int(s.get("hr", 0))
     sf = int(s.get("sf", 0))
-    bip = int(s.get("bip", 0))
     ev_sum = float(s.get("ev_sum", 0.0))
     ev_n = int(s.get("ev_n", 0))
     ev_max = float(s["ev_max"]) if ev_n > 0 and pd.notna(s.get("ev_max", np.nan)) else np.nan
     la_sum = float(s.get("la_sum", 0.0))
     la_n = int(s.get("la_n", 0))
-    hard_hit_n = int(s.get("hard_hit_n", 0))
+    has_hard_hit = "hard_hit_n" in s
+    hard_hit_n = int(s["hard_hit_n"]) if has_hard_hit else None
+    weak_contact_n = max(0, bip - hard_hit_n) if has_hard_hit else bip
+    strike_n = called_strikes + whiffs + fouls + bip
     barrel_n = int(s.get("barrel_n", 0))
     barrel_n_valid = int(s.get("barrel_n_valid", 0))
     xba_sum = float(s.get("xba_sum", 0.0))
@@ -466,6 +532,7 @@ def _compute_seq_row_metrics(s: dict | pd.Series) -> dict:
 
     obp_d = ab + bb + hbp + sf
     whiff_rate = (whiffs / swings) if swings > 0 else np.nan
+    cs_pct = (called_strikes / pitches) if (pitches > 0 and (has_cs or "csw" in s)) else np.nan
     xba_val = (xba_sum / xba_n) if xba_n > 0 else np.nan
     rv100 = (rv_sum / rv_n * 100.0) if rv_n > 0 else np.nan
     xrv100 = (xrv_sum / xrv_n * 100.0) if xrv_n > 0 else np.nan
@@ -479,13 +546,20 @@ def _compute_seq_row_metrics(s: dict | pd.Series) -> dict:
         "Whiffs": whiffs,
         "Fouls": fouls,
         "CSW": csw,
+        "HardHit_N": hard_hit_n,
+        "Has_HardHit": has_hard_hit,
+        "WeakContact_N": weak_contact_n,
+        "Strike_N": strike_n,
         "Take%": (takes / pitches) if pitches > 0 else np.nan,
-        "CS%": (called_strikes / pitches) if (pitches > 0 and (has_cs or "csw" in s)) else np.nan,
+        "CS%": cs_pct,
+        "Called Strike%": cs_pct,
         "Ball%": (balls_thrown / pitches) if (pitches > 0 and (has_balls or (has_takes and (has_cs or "csw" in s)))) else np.nan,
+        "Strike%": (strike_n / pitches) if pitches > 0 else np.nan,
         "Swing%": (swings / pitches) if pitches > 0 else np.nan,
         "Whiff%": whiff_rate,
         "Whiff/Swing%": whiff_rate,
-        "Foul%": (fouls / pitches) if (pitches > 0 and has_fouls) else np.nan,
+        "Whiff% (All)": (whiffs / pitches) if pitches > 0 else np.nan,
+        "Foul%": (fouls / pitches) if pitches > 0 else np.nan,
         "In-Play%": (bip / pitches) if pitches > 0 else np.nan,
         "CSW%": (csw / pitches) if (pitches > 0 and "csw" in s) else np.nan,
         "PA": pa,
@@ -515,7 +589,7 @@ def _compute_seq_row_metrics(s: dict | pd.Series) -> dict:
         "Avg_EV": (ev_sum / ev_n) if ev_n > 0 else np.nan,
         "Max_EV": ev_max,
         "Avg_LA": (la_sum / la_n) if la_n > 0 else np.nan,
-        "HardHit%": (hard_hit_n / ev_n) if ev_n > 0 else np.nan,
+        "HardHit%": (hard_hit_n / ev_n) if (has_hard_hit and ev_n > 0) else np.nan,
         "Barrel%": (barrel_n / barrel_n_valid) if barrel_n_valid > 0 else np.nan,
         "GB%": (gb_n / bb_type_n) if bb_type_n > 0 else np.nan,
         "LD%": (ld_n / bb_type_n) if bb_type_n > 0 else np.nan,
@@ -528,8 +602,11 @@ def reaggregate_sequencing(seq_df: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
     empty_overall = {
         "Pitches": 0, "Takes": 0, "CalledStrikes": 0, "BallsThrown": 0,
         "Swings": 0, "Whiffs": 0, "Fouls": 0, "CSW": 0,
-        "Take%": np.nan, "CS%": np.nan, "Ball%": np.nan, "Swing%": np.nan,
-        "Whiff%": np.nan, "Whiff/Swing%": np.nan, "Foul%": np.nan, "In-Play%": np.nan,
+        "HardHit_N": 0, "Has_HardHit": False, "WeakContact_N": 0, "Strike_N": 0,
+        "Take%": np.nan, "CS%": np.nan, "Called Strike%": np.nan,
+        "Ball%": np.nan, "Strike%": np.nan, "Swing%": np.nan,
+        "Whiff%": np.nan, "Whiff/Swing%": np.nan, "Whiff% (All)": np.nan,
+        "Foul%": np.nan, "In-Play%": np.nan,
         "CSW%": np.nan,
         "PA": 0, "AB": 0, "Hits": 0, "TB": 0, "Outs": 0, "K": 0, "BB": 0, "HBP": 0, "HR": 0, "SF": 0,
         "BA": np.nan, "OBP": np.nan, "SLG": np.nan,
@@ -542,7 +619,7 @@ def reaggregate_sequencing(seq_df: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
         return empty_overall, pd.DataFrame()
 
     candidate_sum_cols = [
-        "pitches", "takes", "called_strikes", "balls_thrown",
+        "pitches", "takes", "called_strikes", "balls_thrown", "balls_n",
         "swings", "whiffs", "fouls", "csw",
         "pa", "ab", "hits", "tb", "outs", "k", "bb", "hbp", "hr", "sf", "bip",
         "ev_sum", "ev_n", "la_sum", "la_n", "hard_hit_n",

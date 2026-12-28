@@ -105,6 +105,33 @@ GLOSSARY_ENTRIES: list[dict] = [
         "aliases": ["In-Play %", "In-Play Rate (In-Play%)"],
     },
     {
+        "key": "Thrown %",
+        "label": "Thrown % (Pitch Usage)",
+        "category": "Swings, Takes & Missing Bats",
+        "tooltip": "Share of all pitches in this situation that were this pitch type (Pitches ÷ Total Situation Pitches).",
+        "dugout_read": "How often the pitcher went to this pitch in the selected situation. Check Thrown % first to see whether a pitch is a true staple or an occasional surprise weapon.",
+        "scale": "Context metric — sums to 100% across the arsenal in any given count or situation.",
+        "aliases": ["Thrown%", "Usage %", "Usage%", "Actual Usage %", "Most Likely Next Pitch"],
+    },
+    {
+        "key": "Strike%",
+        "label": "Strike% (All Non-Ball Pitches)",
+        "category": "Swings, Takes & Missing Bats",
+        "tooltip": "Share of all pitches resulting in a strike or ball in play — (Called Strikes + Whiffs + Fouls + BIP) ÷ Total Pitches (all non-ball/non-HBP pitches).",
+        "dugout_read": "Every pitch that wasn't a ball or hit-by-pitch: called strikes, whiffs, fouls, and balls put in play. High Strike% means the pitcher is attacking the zone or earning swings and avoiding free passes.",
+        "scale": "Good: 66%+ | MLB Avg: ~64% | Danger: <60%.",
+        "aliases": ["Strike %"],
+    },
+    {
+        "key": "Whiff% (All)",
+        "label": "Whiff% (All Pitches)",
+        "category": "Swings, Takes & Missing Bats",
+        "tooltip": "Share of ALL pitches thrown (including takes) that generated a swing-and-miss — Whiffs ÷ Total Pitches.",
+        "dugout_read": "Unlike Whiff/Swing% (which only counts swings), Whiff% (All) shows how many pitches out of every 100 thrown actually miss a bat — making the 100% Pitch Breakdown sum cleanly to 100%.",
+        "scale": "Good: 14%+ | MLB Avg: ~11–12% | Danger: <9%.",
+        "aliases": ["Whiff % (All)"],
+    },
+    {
         "key": "Chase%",
         "label": "Chase% (O-Swing%)",
         "category": "Swings, Takes & Missing Bats",
@@ -299,7 +326,7 @@ GLOSSARY_ENTRIES: list[dict] = [
         "tooltip": "Suggested pitch usage % that leans into your best matchup pitches without becoming 100% predictable and tipping the hitter off.",
         "dugout_read": "Even if a slider grades as your #1 pitch against a hitter, throwing it 100% of the time lets a big-leaguer sit on it and hammer it. Optimal Mix % balances your best stuff with enough secondary pitches to keep the hitter honest and off-balance.",
         "scale": "Green bar > Gray bar = pitch is under-thrown relative to its matchup value.",
-        "aliases": ["Recommended Mix (#1)", "Actual Usage %", "Gap", "Gap (Opt - Act)", "Usage %", "Thrown %", "Thrown%"],
+        "aliases": ["Recommended Mix (#1)"],
     },
     {
         "key": "Small-Sample Guard",
@@ -357,102 +384,253 @@ GLOSSARY_ENTRIES: list[dict] = [
     },
 ]
 
-# Build fast lookup dictionary mapping every canonical key, label, and alias to tooltip text.
-TOOLTIPS: dict[str, str] = {}
-for _entry in GLOSSARY_ENTRIES:
-    TOOLTIPS[_entry["key"]] = _entry["tooltip"]
-    TOOLTIPS[_entry["label"]] = _entry["tooltip"]
-    for _alias in _entry["aliases"]:
-        TOOLTIPS[_alias] = _entry["tooltip"]
+STAT_TOOLTIP_CUE = "💡 Hover over any column header or ? icon for a plain-English stat definition"
 
-# Explicit concise overrides for traditional/diff headers that benefit from exact nuance
-TOOLTIPS.update({
-    "AB": "Official At-Bats (excludes walks, HBP, sacrifices, and catcher interference). Used as the denominator for BA and SLG.",
-    "H / AB": "Raw Hits for official At-Bats in this exact situation (e.g., 1/2 = .500 BA). Check In-Play% and BIP next to it!",
+# Build authoritative dictionary mapping every canonical key, label, and alias to tooltip text.
+STAT_HELP: dict[str, str] = {}
+for _entry in GLOSSARY_ENTRIES:
+    STAT_HELP[_entry["key"]] = _entry["tooltip"]
+    STAT_HELP[_entry["label"]] = _entry["tooltip"]
+    for _alias in _entry["aliases"]:
+        STAT_HELP[_alias] = _entry["tooltip"]
+
+# Explicit concise dugout definitions for every metric card, table column, and alias across Tabs 1–5
+STAT_HELP.update({
+    # Pitch Mix & Funnel
+    "Pitch Type": "Pitch classification thrown (e.g., 4-Seam Fastball, Slider, Changeup). Marked with * when sample is small.",
+    "Pitch": "Pitch classification evaluated in this matchup table.",
+    "Count": "Ball-strike count (balls-strikes) when the pitch was thrown or the plate appearance ended.",
+    "Thrown %": "Share of all pitches in this situation that were this pitch type (Pitches ÷ Total Situation Pitches).",
+    "Thrown%": "Share of all pitches in this situation that were this pitch type (Pitches ÷ Total Situation Pitches).",
+    "Usage %": "Share of all pitches in this situation that were this pitch type (Pitches ÷ Total Situation Pitches).",
+    "Usage%": "Share of all pitches in this situation that were this pitch type (Pitches ÷ Total Situation Pitches).",
+    "Most Likely Next Pitch": "Most frequently thrown pitch in this situation and its share of matching pitches.",
+    "Strike%": "Share of all pitches resulting in a strike or ball in play — (Called Strikes + Whiffs + Fouls + BIP) ÷ Total Pitches (all non-ball/non-HBP pitches).",
+    "Ball%": "Share of all pitches taken outside the zone for a ball, blocked ball, pitchout, or HBP (Ball / HBP ÷ Total Pitches).",
+    "Called Strike%": "Share of all pitches frozen for a called strike (Called Strikes ÷ Total Pitches). Free strikes with zero contact risk.",
+    "CS%": "Share of all pitches frozen for a called strike (Called Strikes ÷ Total Pitches). Free strikes with zero contact risk.",
+    "Take%": "Share of all pitches the hitter didn't swing at (Called Strikes + Balls ÷ Total Pitches).",
+    "Swing%": "Share of all pitches the hitter offered at (Swings ÷ Total Pitches = Whiffs + Fouls + BIP).",
+    "Whiff%": "Swings-and-misses divided by total swings (includes foul tips & missed bunts). Good: 28%+ | MLB Avg: ~24% | Danger: <19%.",
+    "Whiff/Swing%": "Swings-and-misses divided by total swings (Whiffs ÷ Swings). Good: 28%+ | MLB Avg: ~24% | Danger: <19%.",
+    "Whiff/Swing %": "Swings-and-misses divided by total swings (Whiffs ÷ Swings). Good: 28%+ | MLB Avg: ~24% | Danger: <19%.",
+    "Whiff / Swing Rate": "Swings-and-misses divided by total swings (Whiffs ÷ Swings). Good: 28%+ | MLB Avg: ~24% | Danger: <19%.",
+    "Whiff% (All)": "Share of ALL pitches thrown (including takes) that generated a swing-and-miss (Whiffs ÷ Total Pitches).",
+    "Foul%": "Share of all pitches fouled off (Fouls ÷ Total Pitches). Early fouls add strikes; two-strike fouls extend at-bats.",
+    "In-Play%": "Balls put in play divided by TOTAL pitches thrown (BIP ÷ Total Pitches). Read next to BA so tiny samples don't mislead.",
+    "In-Play %": "Balls put in play divided by TOTAL pitches thrown (BIP ÷ Total Pitches). Read next to BA so tiny samples don't mislead.",
+    "In-Play Rate (In-Play%)": "Balls put in play divided by TOTAL pitches thrown (BIP ÷ Total Pitches). Read next to BA so tiny samples don't mislead.",
+    "CSW%": "Called Strikes + Whiffs divided by total pitches thrown. Best single-number pulse of command + stuff (MLB Avg ~28%).",
+    # Traditional & PA Results
+    "BA": "Actual Hits ÷ At-Bats. Good: <.220 | MLB Avg: ~.243 | Danger: .275+. Always check In-Play% and BIP on small samples.",
+    "Overall BA": "Actual Hits ÷ At-Bats across all matching ended plate appearances (MLB Avg ~.243).",
+    "Batting Average (BA)": "Actual Hits ÷ At-Bats across matching ended plate appearances (MLB Avg ~.243). Always check In-Play%.",
+    "Ending BA": "Actual Batting Average allowed on plate appearances ending on this pitch (Hits ÷ At-Bats).",
+    "OBP": "Actual rate batters reach base via hit, walk, or HBP. Good: <.290 | MLB Avg: ~.312 | Danger: .340+.",
+    "Overall OBP": "Actual on-base rate (hits, walks, HBP) across all matching ended plate appearances (MLB Avg ~.312).",
+    "SLG": "Total bases divided by at-bats (1B=1, 2B=2, 3B=3, HR=4). Good: <.360 | MLB Avg: ~.400 | Danger: .450+.",
+    "Pitches": "Total pitches thrown in this situation or row. Bigger sample = steadier read.",
+    "Matching Pitches": "Total pitches matching every active filter combination.",
+    "PA": "Completed plate appearances (hits, outs, strikeouts, walks, HBP, sacrifices, or interference).",
+    "PAs": "Completed plate appearances ending in this count (denominator for PA-Ending Pitch Mix %).",
+    "Completed PAs": "Total completed plate appearances matching active filters.",
+    "Ended PAs": "Total plate appearances that ended on this pitch in this count.",
+    "AB": "Official At-Bats (excludes walks, HBP, sacrifices, and catcher interference). Denominator for BA and SLG.",
+    "H / AB": "Raw Hits over official At-Bats in this exact situation (e.g., 1/2 = .500 BA). Check BIP and In-Play% next to it!",
     "Hits": "Total singles, doubles, triples, and home runs allowed.",
-    "Outs": "Total outs recorded (strikeouts + balls in play outs + sacrifices).",
-    "K": "Total strikeouts recorded.",
+    "Outs": "Total outs recorded (strikeouts + balls-in-play outs + sacrifices).",
+    "K": "Total strikeouts recorded (only possible on 2-strike counts).",
+    "K%": "Strikeouts per plate appearance. Good: 26%+ | MLB Avg: ~22% | Danger: <18%.",
+    "Strikeout Rate (K%)": "Strikeouts per completed plate appearance (Good: 26%+ | MLB Avg: ~22%).",
     "BB": "Total walks allowed (including intentional walks).",
+    "BB%": "Walks per plate appearance. Good: <6.5% | MLB Avg: ~8.2% | Danger: 10%+.",
+    "Avg BB%": "Average walk rate per plate appearance for hitters in this archetype (MLB Avg ~8.2%).",
     "HBP": "Total hit-by-pitches.",
     "HR": "Total home runs allowed.",
-    "BB+HBP": "Free passes allowed (walks + hit-by-pitches).",
+    "BB+HBP": "Total free passes allowed (walks + hit-by-pitches).",
+    "Walk + HBP Rate": "Share of completed plate appearances ending in a free pass (walk or HBP).",
     "Top Put-Away Pitch": "Pitch that finished the most outs (K + outs in play) in this count.",
-    "Primary Pitch": "Most frequently thrown pitch and its overall share of total pitches.",
-    "Actual Usage %": "Historical share of pitches actually thrown in this spot.",
+    # Contact Quality
+    "BIP": "Total fair balls hit into play (hits, field outs, double plays, sac flies, errors). Check BIP before trusting contact stats.",
+    "Avg EV": "Average bat-off-ball exit velocity in mph (lower = weaker contact). Good: <87 mph | MLB Avg: ~88.5 | Danger: 90+ mph.",
+    "Avg EV (mph)": "Average bat-off-ball exit velocity in mph (lower = weaker contact). Good: <87 mph | MLB Avg: ~88.5 | Danger: 90+ mph.",
+    "Avg Exit Velo": "Average bat-off-ball exit velocity in mph (lower = weaker contact). Good: <87 mph | MLB Avg: ~88.5 | Danger: 90+ mph.",
+    "Max EV": "Hardest tracked batted ball allowed in mph.",
+    "Avg LA": "Average launch angle off the bat in degrees. Negative = grounders; 10–25° = dangerous line drives/homers; 45°+ = popups.",
+    "Avg Launch Angle": "Average vertical angle off the bat in degrees (negative = grounders, 10–25° = danger zone).",
+    "Hard-Hit%": "Share of tracked balls in play hit 95+ mph off the bat. Good: <35% | MLB Avg: ~39% | Danger: 44%+.",
+    "Hard-Hit% (95+ mph)": "Share of tracked balls in play hit 95+ mph off the bat. Good: <35% | MLB Avg: ~39% | Danger: 44%+.",
+    "Barrel%": "Share of batted balls struck with the ideal speed + angle combo for HRs/doubles. Good: <6% | MLB Avg: ~8% | Danger: 10%+.",
+    "BIP xBA": "Expected batting average strictly on tracked balls in play from exit speed + launch angle. Compare to actual BA.",
+    "xBA": "Expected hit probability on tracked balls in play from exit speed + launch angle.",
+    "GB%": "Share of classified balls in play hit on the ground (Good: 48%+ | MLB Avg: ~44%). Keeps the ball in the yard.",
+    "LD%": "Share of classified balls in play hit as line drives (lower is better; MLB Avg ~20%).",
+    "FB%": "Share of classified balls in play hit as fly balls or popups.",
+    # Expected Damage & Run Value
+    "wOBA": "Weighted on-base average of ACTUAL run damage allowed per PA (walks, hits, HRs weighted fairly; MLB Avg ~.312).",
+    "xwOBA": "Statcast expected wOBA on ended PAs (K, BB, HBP + BIP exit speed/angle). Strips out luck & defense (MLB Avg ~.312).",
+    "Avg xwOBA": "Average Statcast expected wOBA for hitters in this archetype (MLB Avg ~.312).",
+    "xwOBAcon": "Expected wOBA strictly on BALLS IN PLAY (contact quality only; Good: <.320 | MLB Avg: ~.365 | Danger: .410+).",
+    "Runs Saved / 100": "ACTUAL runs saved per 100 pitches thrown (+ = pitcher saves runs, - = allows runs; MLB Avg 0.0).",
+    "Runs Saved/100": "ACTUAL runs saved per 100 pitches thrown (+ = pitcher saves runs, - = allows runs; MLB Avg 0.0).",
+    "RV/100": "ACTUAL runs saved per 100 pitches thrown (+ = pitcher saves runs, - = allows runs; MLB Avg 0.0).",
+    "xRV / 100": "LUCK-ADJUSTED expected runs saved per 100 pitches (+ = pitcher saves runs; swaps BIP luck for exit speed/angle).",
+    "xRV/100": "LUCK-ADJUSTED expected runs saved per 100 pitches (+ = pitcher saves runs; swaps BIP luck for exit speed/angle).",
+    "Expected Runs Saved (xRV/100)": "LUCK-ADJUSTED expected runs saved per 100 pitches (+ = pitcher saves runs; swaps BIP luck for exit speed/angle).",
+    # Tab 3 Optimal Call & Archetypes
+    "Actual Usage %": "Historical share of pitches actually thrown in this exact spot.",
     "Gap": "Optimal Mix % minus Actual Usage %. Positive = under-thrown pitch worth throwing more.",
     "Gap (Opt - Act)": "Optimal Mix % minus Actual Usage %. Positive = under-thrown pitch worth throwing more.",
+    "Pitcher xRV/100": "Empirical Bayes-shrunk Expected Runs Saved / 100 pitches for this pitcher/staff (+ = saves runs).",
+    "Pitcher RV/100": "Empirical Bayes-shrunk Actual Runs Saved / 100 pitches for this pitcher/staff (+ = saves runs).",
+    "Pitcher Baseline (xRV/100)": "Empirical Bayes-shrunk Expected Runs Saved / 100 pitches (+ = saves runs, luck-adjusted).",
+    "Pitcher Baseline (RV/100)": "Empirical Bayes-shrunk Actual Runs Saved / 100 pitches (+ = saves runs).",
     "Hitter vs Pitch (RV/100)": "Batter's own Run Value/100 against this pitch (+ = batter crushes it; - = batter struggles against it).",
     "vs Fastball": "Batter Run Value / 100 vs. fastballs (+ = crushes fastballs; - = struggles). Opposite sign of pitcher RV/100.",
     "vs Breaking": "Batter Run Value / 100 vs. breaking balls (+ = crushes breakers; - = struggles). Opposite sign of pitcher RV/100.",
     "vs Offspeed": "Batter Run Value / 100 vs. offspeed (+ = crushes offspeed; - = struggles). Opposite sign of pitcher RV/100.",
+    "vs FB (RV/100)": "Average batter Run Value / 100 vs. fastballs in this archetype (+ = crushes fastballs).",
+    "vs Brk (RV/100)": "Average batter Run Value / 100 vs. breaking balls in this archetype (+ = crushes breakers).",
+    "vs Off (RV/100)": "Average batter Run Value / 100 vs. offspeed pitches in this archetype (+ = crushes offspeed).",
+    "Hitter Pitches": "Number of Statcast pitches this batter (or archetype) has seen of this pitch type.",
+    "Archetype": "Data-driven K-Means hitter cluster based on Chase%, Whiff%, Zone-Whiff%, BB%, Barrel%, and pitch-type RV/100.",
+    "Hitters": "Number of qualified MLB hitters assigned to this archetype cluster.",
+    "Example MLB Hitters": "Highest-volume MLB hitters who exemplify this archetype profile.",
+    # Tab 4 Model
     "Test Sample": "Newest 20% of pitches held out strictly for honest accuracy testing (chronological 80/20 split).",
     "Naive Baseline (#1 Pitch)": "Simple guess-the-most-common-pitch score. A good model beats this baseline cleanly.",
     "Model Top-1 Accuracy": "How often the model's #1 predicted pitch matched the actual pitch thrown.",
     "Model Top-2 Accuracy": "How often the actual pitch was inside the model's top 2 picks.",
-    "Pitcher Baseline (xRV/100)": "Empirical Bayes-shrunk Expected Runs Saved / 100 pitches (+ = saves runs, luck-adjusted).",
-    "Pitcher Baseline (RV/100)": "Empirical Bayes-shrunk Actual Runs Saved / 100 pitches (+ = saves runs).",
+    "Log-Loss": "Multi-class probability calibration error on unseen pitches (lower = sharper, more honest probabilities).",
+    # Tab 5 Leaderboard
+    "Pitcher": "Pitcher name (with a pinned benchmark row at the top when comparison is active).",
+    "Team": "MLB pitching club code (ATH normalized from OAK for 2024).",
+    "Role": "Primary pitching role by games started/first inning entry: SP (Starter) or RP (Reliever).",
+    "Throws": "Pitching handedness: R (Right-Handed Pitcher) or L (Left-Handed Pitcher).",
+    "Primary Pitch": "Most frequently thrown pitch and its share of total pitches thrown.",
+    # Funnel Matrix label variations
+    "Swing %": "Share of all pitches the hitter offered at (Swings ÷ Total Pitches = Whiffs + Fouls + BIP).",
+    "Called Strike %": "Share of all pitches frozen for a called strike (Called Strikes ÷ Total Pitches).",
 })
+
+# Backward-compatible alias for existing imports
+TOOLTIPS: dict[str, str] = STAT_HELP
+
+_STAT_HELP_NORM: dict[str, str] = {
+    " ".join(k.lower().split()): v for k, v in STAT_HELP.items()
+}
 
 
 def col_tip(col_name: str) -> str | None:
-    """Resolve a plain-English hover tooltip for any metric, table header, or benchmark/diff column."""
+    """Resolve a plain-English hover tooltip for any metric, table header, pitch column, or benchmark/diff column."""
     if not col_name:
         return None
     name = str(col_name).strip()
-    if name in TOOLTIPS:
-        return TOOLTIPS[name]
+    if name in STAT_HELP:
+        return STAT_HELP[name]
 
-    # Auto-resolve dynamic benchmark/diff column headers like "LAD Staff xRV/100" or "Whiff vs. MLB Avg"
-    low = name.lower()
+    norm = " ".join(name.lower().split())
+    if norm in _STAT_HELP_NORM:
+        return _STAT_HELP_NORM[norm]
+
+    # Canonical pitch columns (used in Tab 2 Count x Pitch Funnel Matrix)
+    from src.constants import CANONICAL_PITCH_COLS
+
+    if name in CANONICAL_PITCH_COLS:
+        return f"Selected funnel metric value for {name} in each count (or difference vs. benchmark when Diff is active)."
+
+    # Dynamic benchmark diff columns (e.g. "xRV/100 vs. MLB Avg", "BA vs. LAD Staff", "xRV/100 Edge vs. MLB Avg")
+    low = norm
     if "vs." in low or "edge vs." in low:
-        prefix = name.split("vs.")[0].strip()
-        if "xrv" in prefix.lower():
-            return f"Difference in Expected Runs Saved/100 vs. benchmark (+ = pitcher better). {TOOLTIPS['xRV/100']}"
-        if "rv" in prefix.lower():
-            return f"Difference in Actual Runs Saved/100 vs. benchmark (+ = pitcher better). {TOOLTIPS['RV/100']}"
-        if "usage" in prefix.lower() or "thrown" in prefix.lower():
-            return "Usage difference vs. benchmark in percentage points (+ = throws it more often than benchmark)."
-        if "whiff" in prefix.lower():
-            return "Whiff% difference vs. benchmark in percentage points (+ = misses more bats)."
-        if "ba" in prefix.lower():
-            return "Batting Average difference vs. benchmark (negative = lower BA allowed, better for pitcher)."
-        if "ev" in prefix.lower():
-            return "Exit Velocity difference vs. benchmark in mph (negative = softer contact allowed, better for pitcher)."
-        if "hh" in prefix.lower() or "hard" in prefix.lower():
-            return "Hard-Hit% difference vs. benchmark in percentage points (negative = fewer hard hits allowed)."
-        if "in-play" in prefix.lower():
-            return "In-Play% difference vs. benchmark in percentage points."
+        prefix = low.split("edge vs.")[0].split("vs.")[0].strip()
+        diff_rules = (
+            ("bip xba", "BIP xBA difference vs. benchmark (negative = weaker expected contact allowed, better for pitcher)."),
+            ("xba", "Expected BA difference vs. benchmark (negative = lower expected hits allowed)."),
+            ("xwobacon", "xwOBAcon difference vs. benchmark (negative = softer contact damage allowed)."),
+            ("xwoba", "xwOBA difference vs. benchmark (negative = lower expected damage allowed)."),
+            ("woba", "wOBA difference vs. benchmark (negative = lower actual run damage allowed)."),
+            ("xrv", f"Difference in Expected Runs Saved/100 vs. benchmark (+ = pitcher better). {STAT_HELP['xRV/100']}"),
+            ("runs saved", f"Difference in Actual Runs Saved/100 vs. benchmark (+ = pitcher better). {STAT_HELP['RV/100']}"),
+            ("rv", f"Difference in Actual Runs Saved/100 vs. benchmark (+ = pitcher better). {STAT_HELP['RV/100']}"),
+            ("whiff% (all)", "Difference in Whiff% of all pitches vs. benchmark in percentage points (+ = more misses)."),
+            ("whiff", "Whiff% difference vs. benchmark in percentage points (+ = misses more bats)."),
+            ("called strike", "Called Strike% difference vs. benchmark in percentage points (+ = more called strikes)."),
+            ("csw", "CSW% difference vs. benchmark in percentage points (+ = better command + stuff)."),
+            ("cs%", "Called Strike% difference vs. benchmark in percentage points (+ = more called strikes)."),
+            ("strike", "Strike% difference vs. benchmark in percentage points (+ = more non-ball pitches)."),
+            ("swing", "Swing% difference vs. benchmark in percentage points."),
+            ("foul", "Foul% difference vs. benchmark in percentage points."),
+            ("ball", "Ball% difference vs. benchmark in percentage points (negative = fewer balls/HBPs)."),
+            ("in-play", "In-Play% difference vs. benchmark in percentage points."),
+            ("usage", "Usage difference vs. benchmark in percentage points (+ = thrown more often than benchmark)."),
+            ("thrown", "Usage difference vs. benchmark in percentage points (+ = thrown more often than benchmark)."),
+            ("barrel", "Barrel% difference vs. benchmark in percentage points (negative = fewer barrels allowed)."),
+            ("hard", "Hard-Hit% difference vs. benchmark in percentage points (negative = fewer 95+ mph hits allowed)."),
+            ("hh", "Hard-Hit% difference vs. benchmark in percentage points (negative = fewer 95+ mph hits allowed)."),
+            ("ev", "Exit Velocity difference vs. benchmark in mph (negative = softer contact allowed, better for pitcher)."),
+            ("gb", "Ground-Ball% difference vs. benchmark in percentage points (+ = more grounders)."),
+            ("obp", "OBP difference vs. benchmark (negative = fewer runners reaching base)."),
+            ("slg", "SLG difference vs. benchmark (negative = less extra-base damage allowed)."),
+            ("ba", "Batting Average difference vs. benchmark (negative = lower BA allowed, better for pitcher)."),
+        )
+        for tok, msg in diff_rules:
+            if tok in prefix:
+                return msg
+        return "Difference vs. comparison benchmark for this metric."
 
-    for key, tip in (
-        ("xrv/100", TOOLTIPS["xRV/100"]),
-        ("rv/100", TOOLTIPS["RV/100"]),
-        ("in-play%", TOOLTIPS["In-Play%"]),
-        ("thrown %", TOOLTIPS["Optimal Mix %"]),
-        ("csw%", TOOLTIPS["CSW%"]),
-        ("whiff%", TOOLTIPS["Whiff%"]),
-        ("xwobacon", TOOLTIPS["xwOBAcon"]),
-        ("xwoba", TOOLTIPS["xwOBA"]),
-        ("woba", TOOLTIPS["wOBA"]),
-        ("xba", TOOLTIPS["xBA"]),
-    ):
+    # Dynamic benchmark value headers (e.g. "LAD Staff xRV/100", "MLB Avg In-Play%")
+    bench_rules = (
+        ("whiff% (all)", STAT_HELP["Whiff% (All)"]),
+        ("whiff/swing%", STAT_HELP["Whiff/Swing%"]),
+        ("whiff%", STAT_HELP["Whiff%"]),
+        ("called strike%", STAT_HELP["Called Strike%"]),
+        ("xwobacon", STAT_HELP["xwOBAcon"]),
+        ("xwoba", STAT_HELP["xwOBA"]),
+        ("woba", STAT_HELP["wOBA"]),
+        ("xrv / 100", STAT_HELP["xRV / 100"]),
+        ("xrv/100", STAT_HELP["xRV/100"]),
+        ("runs saved / 100", STAT_HELP["Runs Saved / 100"]),
+        ("rv/100", STAT_HELP["RV/100"]),
+        ("in-play%", STAT_HELP["In-Play%"]),
+        ("thrown %", STAT_HELP["Thrown %"]),
+        ("csw%", STAT_HELP["CSW%"]),
+        ("bip xba", STAT_HELP["BIP xBA"]),
+        ("xba", STAT_HELP["xBA"]),
+        ("strike%", STAT_HELP["Strike%"]),
+        ("swing%", STAT_HELP["Swing%"]),
+        ("ball%", STAT_HELP["Ball%"]),
+        ("foul%", STAT_HELP["Foul%"]),
+        ("hard-hit%", STAT_HELP["Hard-Hit%"]),
+        ("barrel%", STAT_HELP["Barrel%"]),
+        ("avg ev", STAT_HELP["Avg EV"]),
+        ("gb%", STAT_HELP["GB%"]),
+    )
+    for key, tip in bench_rules:
         if key in low:
             return f"Benchmark / split reference — {tip}"
 
     return None
 
 
-def build_dataframe_column_config(
+def build_column_config(
     columns: Iterable[str],
     overrides: dict | None = None,
 ) -> dict:
-    """Build Streamlit column_config dict attaching glossary hover tooltips to recognized columns."""
+    """Build Streamlit column_config mapping EVERY column name to a hover tooltip without clobbering overrides."""
     cfg: dict = {}
     for col in columns:
         col_str = str(col)
-        if overrides and col_str in overrides:
-            cfg[col_str] = overrides[col_str]
-            continue
         tip = col_tip(col_str)
+        if overrides and col_str in overrides:
+            ov = overrides[col_str]
+            if isinstance(ov, dict):
+                ov_copy = dict(ov)
+                if not ov_copy.get("help") and tip:
+                    ov_copy["help"] = tip
+                cfg[col_str] = ov_copy
+            else:
+                cfg[col_str] = ov
+            continue
         if tip:
             cfg[col_str] = st.column_config.Column(col_str, help=tip)
     if overrides:
@@ -460,6 +638,27 @@ def build_dataframe_column_config(
             if k not in cfg:
                 cfg[k] = v
     return cfg
+
+
+# Backward-compatible alias for existing callers
+build_dataframe_column_config = build_column_config
+
+
+def render_stat_key_popover(columns: Iterable[str], label: str = "📖 Stat Key") -> None:
+    """Render a compact 1-click popover explaining every stat shown in the adjacent table (iPad/mobile backup)."""
+    with st.popover(label):
+        st.caption("Plain-English definitions for the columns in this table:")
+        lines = []
+        for col in columns:
+            col_str = str(col)
+            tip = col_tip(col_str)
+            if tip:
+                lines.append(f"- **{col_str}** — {tip}")
+        if lines:
+            st.markdown("\n".join(lines))
+        else:
+            st.write("No stat definitions registered for these columns.")
+        st.caption("For full pitching scales & examples, open **📖 Dugout Stat Translator** in the left sidebar.")
 
 
 def render_glossary_content(key_prefix: str = "dlg") -> None:

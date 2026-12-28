@@ -25,8 +25,18 @@ from src.data_loaders import _load_league_parquet_bundle_impl, enrich_statcast_d
 from src.glossary import (
     GLOSSARY_CATEGORIES,
     GLOSSARY_ENTRIES,
+    STAT_HELP,
     TAKE_TRAP_CALLOUT_MD,
+    build_column_config,
     col_tip,
+)
+from src.outcome_story import (
+    TAB1_VIEWS,
+    TAB2_DRILL_VIEWS,
+    build_outcome_story_figure,
+    build_pitch_story_table,
+    build_pitch_table_column_config,
+    compute_outcome_story_buckets,
 )
 from src.metrics import (
     build_benchmark_tables_from_pitch_df,
@@ -517,3 +527,338 @@ def test_glossary_coverage_and_tooltips():
     for h in required_headers:
         tip = col_tip(h)
         assert tip and len(tip.strip()) >= 15, f"Missing or too-short tooltip for {h!r}: {tip!r}"
+
+
+def test_outcome_story_six_buckets_sum_to_100_and_graceful_degradation():
+    """6 mutually exclusive outcome buckets sum to exactly 100.0% per pitch type and degrade cleanly without hard_hit_n."""
+    # Mix includes <95 mph BIP, 95+ mph BIP, untracked NaN-EV BIP, foul_tip, foul_bunt, blocked_ball, HBP, called_strike
+    specs = [
+        ("called_strike", np.nan, np.nan),
+        ("called_strike", np.nan, np.nan),
+        ("swinging_strike", np.nan, np.nan),
+        ("foul_tip", np.nan, np.nan),
+        ("missed_bunt", np.nan, np.nan),
+        ("foul", np.nan, np.nan),
+        ("foul_bunt", np.nan, np.nan),
+        ("hit_into_play", "single", 82.0),    # Weak Contact (<95 mph)
+        ("hit_into_play", "field_out", np.nan),  # Untracked BIP -> Weak Contact bucket
+        ("hit_into_play", "double", 101.4),   # Hard Contact (95+ mph)
+        ("ball", np.nan, np.nan),
+        ("blocked_ball", np.nan, np.nan),
+        ("hit_by_pitch", "hit_by_pitch", np.nan),
+    ]
+    rows = []
+    for p_name, p_code in (("4-Seam Fastball", "FF"), ("Slider", "SL")):
+        for idx, (desc, ev, ls) in enumerate(specs, start=1):
+            rows.append({
+                "game_date": "2026-05-10",
+                "game_year": 2026,
+                "game_type": "R",
+                "game_pk": 555001,
+                "at_bat_number": idx + (0 if p_code == "FF" else 100),
+                "pitch_number": 1,
+                "pitch_name": p_name,
+                "pitch_type": p_code,
+                "player_name": "Ace, Test",
+                "pitcher": 123456,
+                "batter": 654321,
+                "stand": "R",
+                "p_throws": "R",
+                "balls": 0,
+                "strikes": 0,
+                "outs_when_up": 0,
+                "on_1b": np.nan,
+                "on_2b": np.nan,
+                "on_3b": np.nan,
+                "inning": 1,
+                "inning_topbot": "Top",
+                "home_team": "SEA",
+                "away_team": "LAD",
+                "description": desc,
+                "events": ev,
+                "delta_run_exp": 0.0,
+                "plate_x": 0.1,
+                "plate_z": 2.5,
+                "sz_top": 3.5,
+                "sz_bot": 1.5,
+                "launch_speed": ls,
+                "launch_angle": 15.0 if desc == "hit_into_play" and pd.notna(ls) else np.nan,
+                "estimated_ba_using_speedangle": 0.30 if desc == "hit_into_play" else np.nan,
+                "estimated_woba_using_speedangle": 0.35 if desc == "hit_into_play" else np.nan,
+                "woba_value": 0.0,
+                "woba_denom": 1.0 if pd.notna(ev) else 0.0,
+                "launch_speed_angle": 3.0 if desc == "hit_into_play" else np.nan,
+                "bb_type": "ground_ball" if desc == "hit_into_play" else np.nan,
+            })
+
+    en = enrich_statcast_df(pd.DataFrame(rows))
+    by_pitch = []
+    for p_name, grp in en.groupby("pitch_name", observed=True):
+        pg = summarize_pitch_group(grp)
+        pg["Pitch Type"] = p_name
+        pg["Usage%"] = len(grp) / len(en) * 100.0
+        by_pitch.append(pg)
+    bp_df = pd.DataFrame(by_pitch)
+
+    story_df, degraded = compute_outcome_story_buckets(bp_df)
+    assert degraded is False
+    for _, row in story_df.iterrows():
+        pct_sum = (
+            row["called_strike_pct"]
+            + row["whiff_pct"]
+            + row["foul_pct"]
+            + row["weak_contact_pct"]
+            + row["hard_contact_pct"]
+            + row["ball_hbp_pct"]
+        )
+        assert pct_sum == pytest.approx(100.0, abs=1e-4)
+        assert row["called_strike_n"] == 2
+        assert row["whiff_n"] == 3  # swinging_strike + foul_tip + missed_bunt
+        assert row["foul_n"] == 2   # foul + foul_bunt
+        assert row["weak_contact_n"] == 2  # 82.0 mph + NaN EV untracked
+        assert row["hard_contact_n"] == 1  # 101.4 mph
+        assert row["ball_hbp_n"] == 3      # ball + blocked_ball + hit_by_pitch
+
+    fig, fig_deg = build_outcome_story_figure(bp_df)
+    assert fig_deg is False
+    assert len(fig.data) == 6
+
+    # Real league_sequencing.parquet check
+    real_bundle = _load_league_parquet_bundle_impl((2026,))
+    if real_bundle["has_data"]:
+        _, real_bp = reaggregate_sequencing(filter_league_df(real_bundle["sequencing"], balls=1, strikes=2))
+        real_story, real_deg = compute_outcome_story_buckets(real_bp)
+        assert real_deg is False
+        for _, r in real_story.iterrows():
+            s = (
+                r["called_strike_pct"]
+                + r["whiff_pct"]
+                + r["foul_pct"]
+                + r["weak_contact_pct"]
+                + r["hard_contact_pct"]
+                + r["ball_hbp_pct"]
+            )
+            assert s == pytest.approx(100.0, abs=1e-4)
+
+        # Graceful degradation on real league_count_outcomes.parquet (missing hard_hit_n)
+        co_sub = filter_league_df(real_bundle["count_outcomes"], count_str="1-2")
+        co_rows = []
+        co_tot = int(co_sub["pitches"].sum())
+        for p_name, grp in co_sub.groupby("pitch_name", observed=True):
+            agg_p = reaggregate_count_outcomes(grp)
+            agg_p["Pitch Type"] = p_name
+            agg_p["Usage%"] = agg_p["Pitches"] / co_tot * 100.0
+            co_rows.append(agg_p)
+        co_bp = pd.DataFrame(co_rows)
+        co_story, co_deg = compute_outcome_story_buckets(co_bp)
+        assert co_deg is True
+        for _, r in co_story.iterrows():
+            s = (
+                r["called_strike_pct"]
+                + r["whiff_pct"]
+                + r["foul_pct"]
+                + r["weak_contact_pct"]
+                + r["hard_contact_pct"]
+                + r["ball_hbp_pct"]
+            )
+            assert s == pytest.approx(100.0, abs=1e-4)
+        co_fig, co_fig_deg = build_outcome_story_figure(co_bp)
+        assert co_fig_deg is True
+        assert len(co_fig.data) == 5
+
+    # Graceful degradation when called_strikes, fouls, balls_thrown, and hard_hit_n are all stripped
+    stripped_seq = pd.DataFrame([{
+        "pitch_name": "4-Seam Fastball",
+        "pitches": 100,
+        "swings": 48,
+        "whiffs": 14,
+        "csw": 31,
+        "bip": 18,
+    }])
+    _, stripped_bp = reaggregate_sequencing(stripped_seq)
+    st_story, st_deg = compute_outcome_story_buckets(stripped_bp)
+    assert st_deg is True
+    r0 = st_story.iloc[0]
+    assert (
+        r0["called_strike_pct"]
+        + r0["whiff_pct"]
+        + r0["foul_pct"]
+        + r0["weak_contact_pct"]
+        + r0["hard_contact_pct"]
+        + r0["ball_hbp_pct"]
+    ) == pytest.approx(100.0, abs=1e-4)
+
+
+def test_strike_swing_whiff_inplay_math_definitions():
+    """Strike%, Swing%, Whiff/Swing%, Whiff% (All), and In-Play% match raw Statcast descriptions."""
+    en = enrich_statcast_df(_make_synthetic_raw_statcast(2026, n_games=4))
+    pg = summarize_pitch_group(en)
+    n = len(en)
+
+    cs = int((en["description"] == "called_strike").sum())
+    wh = int(en["is_whiff"].sum())
+    fl = int(en["is_foul"].sum())
+    bip = int((en["description"] == "hit_into_play").sum())
+    sw = int(en["is_swing"].sum())
+    balls = int(en["is_ball"].sum())
+
+    assert pg["Strike%"] == pytest.approx((cs + wh + fl + bip) / n, abs=1e-6)
+    assert pg["Strike%"] == pytest.approx(1.0 - (balls / n), abs=1e-6)
+    assert pg["Swing%"] == pytest.approx(sw / n, abs=1e-6)
+    assert pg["Whiff/Swing%"] == pytest.approx(wh / sw, abs=1e-6)
+    assert pg["Whiff% (All)"] == pytest.approx(wh / n, abs=1e-6)
+    assert pg["In-Play%"] == pytest.approx(bip / n, abs=1e-6)
+    assert (
+        pg["Ball%"] + pg["Called Strike%"] + pg["Whiff% (All)"] + pg["Foul%"] + pg["In-Play%"]
+    ) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_every_column_across_all_views_has_tooltip_in_build_column_config():
+    """Every column in every Tab 1, Tab 2, Tab 3, and Tab 5 table resolves to a non-empty help tooltip."""
+    en = enrich_statcast_df(_make_synthetic_raw_statcast(2026, n_games=3))
+    rows = []
+    for p_name, grp in en.groupby("pitch_name", observed=True):
+        pg = summarize_pitch_group(grp)
+        pg["Pitch Type"] = p_name
+        pg["Usage%"] = len(grp) / len(en) * 100.0
+        rows.append(pg)
+    bp_df = pd.DataFrame(rows)
+
+    all_column_sets = []
+    for view in TAB1_VIEWS:
+        for show_diff in (False, True):
+            df_v, _, _ = build_pitch_story_table(bp_df, view, bench_by_pitch_df=bp_df if show_diff else None, show_diff=show_diff)
+            all_column_sets.append((f"Tab1:{view}:diff={show_diff}", list(df_v.columns)))
+    for view in TAB2_DRILL_VIEWS:
+        for cnt in ("0-0", "1-2"):
+            for show_diff in (False, True):
+                df_v, _, _ = build_pitch_story_table(bp_df, view, bench_by_pitch_df=bp_df if show_diff else None, show_diff=show_diff, count_str=cnt)
+                all_column_sets.append((f"Tab2:{view}:{cnt}:diff={show_diff}", list(df_v.columns)))
+
+    all_column_sets.extend([
+        ("Tab2:Main", ["Count", "PA", "AB", "Hits", "Outs", "K", "BB", "HBP", "HR", "BA", "OBP", "SLG", "K%", "BB%", "Top Put-Away Pitch"]),
+        ("Tab2:Funnel:Pitches", ["Count", "Pitches", "4-Seam Fastball", "Slider", "Changeup"]),
+        ("Tab2:Funnel:PAs", ["Count", "PAs", "4-Seam Fastball", "Slider", "Changeup"]),
+        ("Tab3:Opt", ["Pitch", "Optimal Mix %", "Actual Usage %", "Gap", "Pitcher xRV/100", "Pitcher RV/100", "LAD Staff xRV/100", "xRV/100 Edge vs. LAD Staff", "CSW%", "LAD Staff CSW%", "Whiff%", "LAD Staff Whiff%", "In-Play%", "Ending BA", "Hitter vs Pitch (RV/100)", "Matchup Edge", "Best Target", "Hitter Pitches", "Hitter Whiff%"]),
+        ("Tab3:Archetypes", ["Archetype", "Hitters", "Chase%", "Whiff%", "Z-Whiff%", "BB%", "Barrel%", "xwOBA", "vs FB (RV/100)", "vs Brk (RV/100)", "vs Off (RV/100)", "Example MLB Hitters"]),
+        ("Tab5:Team", ["Team", "Pitches", "PA", "BA", "OBP", "xwOBA", "K%", "BB%", "Whiff%", "CSW%", "Avg EV (mph)", "Hard-Hit%", "Barrel%", "Runs Saved/100", "xRV/100", "Primary Pitch"]),
+        ("Tab5:Pitcher", ["Pitcher", "Team", "Role", "Throws", "Pitches", "PA", "BA", "OBP", "xwOBA", "K%", "BB%", "Whiff%", "CSW%", "Avg EV (mph)", "Hard-Hit%", "Barrel%", "Runs Saved/100", "xRV/100", "Primary Pitch"]),
+    ])
+
+    for ctx, cols in all_column_sets:
+        cfg = build_column_config(cols)
+        for col in cols:
+            assert col in cfg, f"{ctx}: missing column_config entry for {col!r}"
+            help_txt = cfg[col].get("help") if isinstance(cfg[col], dict) else None
+            assert help_txt and len(str(help_txt).strip()) >= 15, f"{ctx}: empty/short tooltip for {col!r}: {help_txt!r}"
+        if ctx.startswith(("Tab1:", "Tab2:Pitch Story", "Tab2:100%", "Tab2:Contact", "Tab2:PA-Ending")):
+            show_d = "diff=True" in ctx
+            pcfg = build_pitch_table_column_config(cols, show_diff=show_d)
+            for col in cols:
+                assert col in pcfg, f"{ctx}: missing pitch_table column_config entry for {col!r}"
+                p_help = pcfg[col].get("help") if isinstance(pcfg[col], dict) else None
+                assert p_help and len(str(p_help).strip()) >= 15, f"{ctx}: empty/short pitch_table tooltip for {col!r}: {p_help!r}"
+
+    # Ensure Thrown % / Usage % no longer carry the wrong Optimal Mix recommendation tooltip
+    assert "optimal" not in STAT_HELP["Thrown %"].lower()
+    assert "optimal" not in STAT_HELP["Usage %"].lower()
+
+
+def test_inline_diff_zero_extra_columns_and_small_sample_guardrails():
+    """Inline benchmark diffs keep exact column counts, format cleanly, and suppress noisy small-sample highlights."""
+    pitcher_bp = pd.DataFrame([
+        {
+            "Pitch Type": "4-Seam Fastball", "Pitches": 100, "Usage%": 41.0,
+            "Strike%": 0.65, "Swing%": 0.45, "Whiff/Swing%": 0.25, "Whiff%": 0.25, "Whiff% (All)": 0.1125,
+            "Ball%": 0.35, "Called Strike%": 0.17, "CS%": 0.17, "Foul%": 0.1675, "In-Play%": 0.20, "CSW%": 0.2825,
+            "BIP": 20, "AB": 20, "Hits": 6, "PA": 20, "Outs": 14, "K": 0, "BB": 0, "HBP": 0, "HR": 1,
+            "BA": 0.300, "xwOBA": 0.320, "Avg_EV": 91.5, "HardHit%": 0.45, "Barrel%": 0.10, "BIP_xBA": 0.290, "GB%": 0.40,
+            "RV/100": 0.80, "xRV/100": 1.42,
+        },
+        {
+            "Pitch Type": "Curveball", "Pitches": 12, "Usage%": 5.0,  # < 15 pitches -> low sample everywhere
+            "Strike%": 0.50, "Swing%": 0.50, "Whiff/Swing%": 0.50, "Whiff%": 0.50, "Whiff% (All)": 0.25,
+            "Ball%": 0.50, "Called Strike%": 0.0, "CS%": 0.0, "Foul%": 0.0, "In-Play%": 0.25, "CSW%": 0.25,
+            "BIP": 3, "AB": 3, "Hits": 2, "PA": 3, "Outs": 1, "K": 0, "BB": 0, "HBP": 0, "HR": 0,
+            "BA": 0.667, "xwOBA": 0.500, "Avg_EV": 99.0, "HardHit%": 1.0, "Barrel%": 0.33, "BIP_xBA": 0.550, "GB%": 0.33,
+            "RV/100": -5.00, "xRV/100": -4.00,
+        },
+        {
+            "Pitch Type": "Slider", "Pitches": 40, "Usage%": 20.0,  # >= 15 pitches, < 10 BIP
+            "Strike%": 0.70, "Swing%": 0.55, "Whiff/Swing%": 0.40, "Whiff%": 0.40, "Whiff% (All)": 0.22,
+            "Ball%": 0.30, "Called Strike%": 0.15, "CS%": 0.15, "Foul%": 0.18, "In-Play%": 0.15, "CSW%": 0.37,
+            "BIP": 6, "AB": 6, "Hits": 3, "PA": 6, "Outs": 3, "K": 0, "BB": 0, "HBP": 0, "HR": 0,
+            "BA": 0.500, "xwOBA": 0.410, "Avg_EV": 96.0, "HardHit%": 0.67, "Barrel%": 0.17, "BIP_xBA": 0.420, "GB%": 0.33,
+            "RV/100": 2.10, "xRV/100": 2.40,
+        },
+    ])
+    bench_bp = pd.DataFrame([
+        {
+            "Pitch Type": "4-Seam Fastball", "Pitches": 5000, "Usage%": 41.2,
+            "Strike%": 0.64, "Swing%": 0.46, "Whiff/Swing%": 0.22, "Whiff%": 0.22, "Whiff% (All)": 0.1012,
+            "Ball%": 0.36, "Called Strike%": 0.16, "CS%": 0.16, "Foul%": 0.18, "In-Play%": 0.19, "CSW%": 0.26,
+            "BIP": 950, "AB": 950, "Hits": 309, "PA": 950, "Outs": 641, "K": 0, "BB": 0, "HBP": 0, "HR": 30,
+            "BA": 0.325, "xwOBA": 0.330, "Avg_EV": 87.2, "HardHit%": 0.40, "Barrel%": 0.08, "BIP_xBA": 0.310, "GB%": 0.42,
+            "RV/100": 0.10, "xRV/100": 0.47,
+        },
+        {
+            "Pitch Type": "Curveball", "Pitches": 1000, "Usage%": 8.0,
+            "Strike%": 0.60, "Swing%": 0.40, "Whiff/Swing%": 0.30, "Whiff%": 0.30, "Whiff% (All)": 0.12,
+            "Ball%": 0.40, "Called Strike%": 0.18, "CS%": 0.18, "Foul%": 0.15, "In-Play%": 0.15, "CSW%": 0.30,
+            "BIP": 150, "AB": 150, "Hits": 30, "PA": 150, "Outs": 120, "K": 0, "BB": 0, "HBP": 0, "HR": 2,
+            "BA": 0.200, "xwOBA": 0.260, "Avg_EV": 85.0, "HardHit%": 0.30, "Barrel%": 0.04, "BIP_xBA": 0.220, "GB%": 0.50,
+            "RV/100": 0.50, "xRV/100": 0.60,
+        },
+        {
+            "Pitch Type": "Slider", "Pitches": 2000, "Usage%": 18.0,
+            "Strike%": 0.65, "Swing%": 0.48, "Whiff/Swing%": 0.32, "Whiff%": 0.32, "Whiff% (All)": 0.15,
+            "Ball%": 0.35, "Called Strike%": 0.16, "CS%": 0.16, "Foul%": 0.17, "In-Play%": 0.17, "CSW%": 0.31,
+            "BIP": 340, "AB": 340, "Hits": 75, "PA": 340, "Outs": 265, "K": 0, "BB": 0, "HBP": 0, "HR": 5,
+            "BA": 0.221, "xwOBA": 0.280, "Avg_EV": 86.0, "HardHit%": 0.32, "Barrel%": 0.05, "BIP_xBA": 0.240, "GB%": 0.46,
+            "RV/100": 0.40, "xRV/100": 0.50,
+        },
+    ])
+
+    for view in TAB2_DRILL_VIEWS:
+        df_off, _, _ = build_pitch_story_table(pitcher_bp, view, bench_by_pitch_df=None, show_diff=False, count_str="0-0")
+        df_on, st_on, meta = build_pitch_story_table(pitcher_bp, view, bench_by_pitch_df=bench_bp, show_diff=True, count_str="0-0")
+        assert list(df_on.columns) == list(df_off.columns), f"Diff inflated columns in {view}"
+        if view == "PA-Ending Totals":
+            assert "K" not in df_on.columns
+            assert meta["omitted_k_note"] is True
+
+        # Check exact inline formatting on Pitch Story & Contact Quality
+        ff_row = df_on[df_on["Pitch Type"].str.startswith("4-Seam Fastball")].iloc[0]
+        if view == "Pitch Story":
+            assert ff_row["Thrown %"] == "41.0% (-0.2 pp)"
+            assert ff_row["BA"] == ".300 (-.025)"
+            assert ff_row["xRV / 100"] == "+1.42 (+0.95)"
+        elif view == "Contact Quality (When Hit)":
+            assert ff_row["Avg EV"] == "91.5 mph (+4.3)"
+
+        # Verify Curveball (< 15 pitches) gets * marker and zero highlight CSS
+        cb_idx = df_on.index[df_on["Pitch Type"].str.startswith("Curveball")][0]
+        assert df_on.at[cb_idx, "Pitch Type"].endswith("*")
+        st_on._compute()
+        for col_i in range(len(df_on.columns)):
+            css_val = st_on.ctx.get((cb_idx, col_i), [])
+            assert not any("background-color" in str(pair) for pair in css_val), f"Noisy Curveball row highlighted in {view}"
+
+        # Verify Slider (>= 15 pitches, < 10 BIP) has zero BA/EV highlight CSS
+        sl_idx = df_on.index[df_on["Pitch Type"].str.startswith("Slider")][0]
+        if view == "Contact Quality (When Hit)":
+            assert df_on.at[sl_idx, "Pitch Type"].endswith("*")
+            for cname in ("BA", "Avg EV", "Hard-Hit%", "Barrel%", "BIP xBA"):
+                c_idx = df_on.columns.get_loc(cname)
+                css_val = st_on.ctx.get((sl_idx, c_idx), [])
+                assert not any("background-color" in str(pair) for pair in css_val), f"Noisy Slider {cname} highlighted"
+        elif view == "Pitch Story":
+            assert df_on.at[sl_idx, "BA"].endswith("*")
+            ba_c_idx = df_on.columns.get_loc("BA")
+            assert not any("background-color" in str(pair) for pair in st_on.ctx.get((sl_idx, ba_c_idx), []))
+
+    # Verify K column IS included on 2-strike count ("1-2")
+    df_12, _, meta_12 = build_pitch_story_table(pitcher_bp, "PA-Ending Totals", count_str="1-2")
+    assert "K" in df_12.columns
+    assert meta_12["omitted_k_note"] is False
+

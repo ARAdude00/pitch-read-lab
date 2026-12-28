@@ -28,6 +28,36 @@ st.set_page_config(
     layout="wide",
 )
 
+st.markdown(
+    """
+    <style>
+        @media (max-width: 1440px) {
+            section[data-testid="stSidebar"][data-collapsed="false"],
+            section[data-testid="stSidebar"][aria-expanded="true"] {
+                width: 204px !important;
+                min-width: 204px !important;
+                max-width: 204px !important;
+            }
+            section[data-testid="stSidebar"][data-collapsed="false"] [data-testid="stSidebarContent"],
+            section[data-testid="stSidebar"][aria-expanded="true"] > div:first-child {
+                width: 204px !important;
+            }
+            section[data-testid="stSidebar"][data-collapsed="false"] [data-testid="stSidebarUserContent"] {
+                padding-left: 0.65rem !important;
+                padding-right: 0.65rem !important;
+            }
+        }
+        .block-container, [data-testid="stMainBlockContainer"] {
+            padding-left: 0.55rem !important;
+            padding-right: 0.55rem !important;
+            padding-top: 2.75rem !important;
+            max-width: 100% !important;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 # --- Header & Built-In Instructions ---
 st.title("⚾ Pitch Read & Sequencing Lab")
 st.caption(
@@ -112,6 +142,7 @@ with st.sidebar:
         ["MLB League Average", "Specific MLB Team", "Off"],
         index=0,
         key="benchmark_mode",
+        format_func=lambda x: "MLB Average" if x == "MLB League Average" else x,
         help="Compare KPIs, charts, and tables against MLB League Average (instant Parquet), any specific MLB pitching staff, or turn off.",
     )
     bench_team_label = ""

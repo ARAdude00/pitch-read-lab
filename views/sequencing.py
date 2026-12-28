@@ -13,31 +13,24 @@ from src.constants import (
     fmt_pct,
     fmt_signed,
 )
-from src.glossary import build_dataframe_column_config, col_tip
+from src.glossary import (
+    STAT_TOOLTIP_CUE,
+    build_column_config,
+    col_tip,
+    render_stat_key_popover,
+)
 from src.metrics import (
     filter_league_df,
     reaggregate_sequencing,
     summarize_pitch_group,
 )
-
-
-def _fmt_pp_diff(val, mlb_val, already_pct100: bool = False) -> str:
-    if pd.isna(val) or pd.isna(mlb_val):
-        return "---"
-    diff = (float(val) - float(mlb_val)) * (1.0 if already_pct100 else 100.0)
-    return f"{diff:+.1f} pp"
-
-
-def _fmt_avg_diff(val, mlb_val) -> str:
-    if pd.isna(val) or pd.isna(mlb_val):
-        return "---"
-    return f"{float(val) - float(mlb_val):+.3f}"
-
-
-def _fmt_num_diff(val, mlb_val, suffix: str = "", decimals: int = 1) -> str:
-    if pd.isna(val) or pd.isna(mlb_val):
-        return "---"
-    return f"{float(val) - float(mlb_val):+.{decimals}f}{suffix}"
+from src.outcome_story import (
+    TAB1_VIEWS,
+    build_outcome_story_figure,
+    build_pitch_story_table,
+    build_pitch_table_column_config,
+    render_view_switcher,
+)
 
 
 def render_sequencing_tab(
@@ -222,7 +215,7 @@ def render_sequencing_tab(
     m1, m2, m3 = st.columns(3)
     p_delta = f"{int(sub['pitcher'].nunique())} pitchers" if (not is_full_league and scope_mode == "Team Pitching Staff") else None
     m1.metric("Matching Pitches", f"{n:,}", delta=p_delta, delta_color="off", help=col_tip("Matching Pitches"))
-    m2.metric("Most Likely Next Pitch", f"{mix.index[0]} ({mix.iloc[0]:.1f}%)", help=col_tip("Usage %"))
+    m2.metric("Most Likely Next Pitch", f"{mix.index[0]} ({mix.iloc[0]:.1f}%)", help=col_tip("Most Likely Next Pitch"))
 
     if show_mlb_cmp:
         xrv_d, xrv_c = fmt_delta_vs_mlb(
@@ -400,58 +393,50 @@ def render_sequencing_tab(
         st.pyplot(fig2)
         plt.close(fig2)
 
-    # Breakdown table by Next Pitch Type: full decision funnel, BA, expected damage, xRV/100, and Exit Data
+    # 100-Pitch Outcome Story Chart (Plotly) directly above per-pitch breakdown
     st.divider()
-    tbl_hdr_c1, tbl_hdr_c2 = st.columns([2.4, 1.0])
-    tbl_hdr_c1.markdown("**Results & Ball-in-Play Exit Data by Next Pitch Type**")
+    st.markdown("**100-Pitch Outcome Story by Next Pitch Type**")
+    fig_story, degraded_hh = build_outcome_story_figure(
+        by_pitch_df,
+        title=f"Every Next Pitch Accounted For (n={n:,}) — Hover Any Segment for Details",
+    )
+    st.plotly_chart(fig_story, width="stretch", config={"displayModeBar": False})
+    if degraded_hh:
+        st.caption("Note: 95+ mph hard-hit split is unavailable in this pre-aggregated source, so all balls in play are combined.")
+
+    # Focused 3-View Breakdown Table with inline benchmark diffs (zero horizontal clipping)
+    st.markdown("**Results & Ball-in-Play Exit Data by Next Pitch Type**")
+    view_c, diff_c = st.columns([3.1, 1.15])
+    with view_c:
+        active_view = render_view_switcher(TAB1_VIEWS, key="t1_table_view")
     show_tbl_diff = False
     if show_mlb_cmp and not mlb_by_pitch.empty:
-        show_tbl_diff = tbl_hdr_c2.toggle(f"Show Diff vs. {bench_label}", value=True, key="t1_show_diff")
+        show_tbl_diff = diff_c.toggle(f"Show Diff vs. {bench_label}", value=True, key="t1_show_diff")
 
-    mlb_lookup = mlb_by_pitch.set_index("Pitch Type").to_dict(orient="index") if (show_tbl_diff and not mlb_by_pitch.empty) else {}
-    tbl_rows = []
-    for _, r in by_pitch_df.iterrows():
-        p_name = r["Pitch Type"]
-        row_out = {
-            "Pitch Type": p_name,
-            "Pitches": int(r["Pitches"]),
-            "Usage %": f"{r['Usage%']:.1f}%",
-        }
-        m_ref = mlb_lookup.get(p_name)
-        if show_tbl_diff:
-            row_out[f"Usage vs. {bench_label}"] = _fmt_pp_diff(r["Usage%"], m_ref["Usage%"], already_pct100=True) if m_ref else "---"
-        row_out["Swing%"] = fmt_pct(r.get("Swing%"))
-        row_out["Whiff%"] = fmt_pct(r["Whiff%"])
-        if show_tbl_diff:
-            row_out[f"Whiff vs. {bench_label}"] = _fmt_pp_diff(r["Whiff%"], m_ref["Whiff%"]) if m_ref else "---"
-        row_out["In-Play%"] = fmt_pct(r.get("In-Play%"))
-        row_out["BA"] = fmt_avg(r["BA"])
-        if show_tbl_diff:
-            row_out[f"BA vs. {bench_label}"] = _fmt_avg_diff(r["BA"], m_ref["BA"]) if m_ref else "---"
-        row_out["H / AB"] = f"{int(r['Hits'])}/{int(r['AB'])}" if r["AB"] > 0 else "0/0"
-        row_out["xwOBA"] = fmt_avg(r.get("xwOBA"))
-        row_out["xwOBAcon"] = fmt_avg(r.get("xwOBAcon"))
-        row_out["xRV/100"] = fmt_signed(r.get("xRV/100"), decimals=2)
-        if show_tbl_diff:
-            row_out[f"xRV/100 vs. {bench_label}"] = _fmt_num_diff(r.get("xRV/100"), m_ref.get("xRV/100"), decimals=2) if m_ref else "---"
-        row_out["BIP"] = int(r["BIP"])
-        row_out["Avg EV"] = fmt_num(r["Avg_EV"], " mph")
-        if show_tbl_diff:
-            row_out[f"EV vs. {bench_label}"] = _fmt_num_diff(r["Avg_EV"], m_ref["Avg_EV"], " mph") if m_ref else "---"
-        row_out["Max EV"] = fmt_num(r["Max_EV"], " mph")
-        row_out["Avg LA"] = fmt_num(r["Avg_LA"], "°")
-        row_out["Hard-Hit%"] = fmt_pct(r["HardHit%"])
-        if show_tbl_diff:
-            row_out[f"HH vs. {bench_label}"] = _fmt_pp_diff(r["HardHit%"], m_ref["HardHit%"]) if m_ref else "---"
-        row_out["Barrel%"] = fmt_pct(r["Barrel%"])
-        row_out["BIP xBA"] = fmt_avg(r["BIP_xBA"])
-        row_out["GB%"] = fmt_pct(r["GB%"])
-        tbl_rows.append(row_out)
+    seq_tbl_df, seq_styled_df, tbl_meta = build_pitch_story_table(
+        by_pitch_df=by_pitch_df,
+        view_name=active_view,
+        bench_by_pitch_df=mlb_by_pitch if show_tbl_diff else None,
+        show_diff=show_tbl_diff,
+    )
+    cue_c, key_c = st.columns([3.15, 0.85])
+    cue_c.caption(STAT_TOOLTIP_CUE)
+    with key_c:
+        render_stat_key_popover(seq_tbl_df.columns)
 
-    seq_tbl_df = pd.DataFrame(tbl_rows)
     st.dataframe(
-        seq_tbl_df,
+        seq_styled_df,
         width="stretch",
         hide_index=True,
-        column_config=build_dataframe_column_config(seq_tbl_df.columns),
+        column_config=build_pitch_table_column_config(seq_tbl_df.columns, show_diff=show_tbl_diff),
     )
+
+    notes = []
+    if active_view == "100% Pitch Breakdown":
+        notes.append("Every pitch thrown is accounted for: `Ball% + Called Strike% + Whiff% (All) + Foul% + In-Play% = 100%`.")
+    if show_tbl_diff:
+        notes.append(f"Inline diffs compare directly vs. **{bench_label}** (`pp` = percentage points; green = better for pitcher, red = worse).")
+    if tbl_meta["has_low_sample"]:
+        notes.append(f"`*` Low sample (< {tbl_meta['low_sample_pitches']} pitches or < {tbl_meta['low_sample_bip']} BIP) — interpret cautiously; strong highlights suppressed.")
+    if notes:
+        st.caption(" • ".join(notes))

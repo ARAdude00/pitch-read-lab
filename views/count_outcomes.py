@@ -12,12 +12,27 @@ from src.constants import (
     fmt_pct,
     fmt_signed,
 )
-from src.glossary import build_dataframe_column_config, col_tip
+from src.glossary import (
+    STAT_TOOLTIP_CUE,
+    build_column_config,
+    col_tip,
+    render_stat_key_popover,
+)
 from src.metrics import (
     filter_league_df,
     reaggregate_count_outcomes,
+    reaggregate_sequencing,
     summarize_pa_group,
     summarize_pitch_group,
+)
+from src.outcome_story import (
+    LOW_SAMPLE_BIP,
+    LOW_SAMPLE_PITCHES,
+    TAB2_DRILL_VIEWS,
+    build_outcome_story_figure,
+    build_pitch_story_table,
+    build_pitch_table_column_config,
+    render_view_switcher,
 )
 
 FUNNEL_MATRIX_OPTIONS = [
@@ -68,8 +83,13 @@ def _fmt_matrix_diff(val, bench_val, kind: str) -> str:
     return f"{diff:+.2f}"
 
 
-def _style_funnel_diff_cell(val, kind: str, higher_is_better: bool | None) -> str:
-    if not isinstance(val, str) or val in ("---", ""):
+def _style_funnel_diff_cell(
+    val,
+    kind: str,
+    higher_is_better: bool | None,
+    low_sample: bool = False,
+) -> str:
+    if low_sample or not isinstance(val, str) or val in ("---", ""):
         return ""
     try:
         num = float(val.replace("%", "").replace("+", ""))
@@ -241,14 +261,18 @@ def render_count_outcomes_tab(
         "BB%": display_df["BB%"].apply(fmt_pct),
         "Top Put-Away Pitch": display_df["Top Put-Away Pitch"],
     })
+    cue_co1, cue_co2 = st.columns([3.15, 0.85])
+    cue_co1.caption(STAT_TOOLTIP_CUE)
+    with cue_co2:
+        render_stat_key_popover(display_table.columns)
     st.dataframe(
         display_table,
         width="stretch",
         hide_index=True,
         height=495,
-        column_config=build_dataframe_column_config(
+        column_config=build_column_config(
             display_table.columns,
-            overrides={"Count": st.column_config.TextColumn("Count", width="medium")},
+            overrides={"Count": st.column_config.TextColumn("Count", width="medium", help=col_tip("Count"))},
         ),
     )
 
@@ -390,6 +414,7 @@ def render_count_outcomes_tab(
     ordered_pitches: list[str] = []
     pct_rows_display: list[dict] = []
     pct_rows_numeric: list[dict] = []
+    pct_rows_low_sample: list[dict[str, bool]] = []
 
     if is_full_league:
         val_col = "pa" if use_pa_only else "pitches"
@@ -411,8 +436,15 @@ def render_count_outcomes_tab(
 
             row_disp: dict = {"Count": cnt, "PAs" if use_pa_only else "Pitches": tot_c}
             row_num: dict = {"Count": cnt, "Pitches": tot_c}
+            row_low: dict[str, bool] = {}
             for p_col in ordered_pitches:
                 p_sub = c_slice[c_slice["pitch_name"] == p_col]
+                cell_pitches = int(p_sub["pitches"].sum()) if not p_sub.empty else 0
+                cell_bip = int(p_sub["bip"].sum()) if (not p_sub.empty and "bip" in p_sub.columns) else 0
+                is_low = (cell_pitches < LOW_SAMPLE_PITCHES) or (
+                    matrix_metric in ("BA", "xwOBAcon") and cell_bip < LOW_SAMPLE_BIP
+                )
+                row_low[p_col] = is_low
                 if is_usage_mode:
                     val = (float(p_sub[val_col].sum()) / tot_c * 100.0) if tot_c > 0 else np.nan
                     bench_val = (
@@ -432,6 +464,7 @@ def render_count_outcomes_tab(
                 row_num[p_col] = 0.0 if (is_usage_mode and pd.isna(val)) else val
                 row_disp[p_col] = _fmt_matrix_diff(val, bench_val, metric_kind) if diff_mix_toggle else _fmt_matrix_val(val, metric_kind)
             pct_rows_display.append(row_disp)
+            pct_rows_low_sample.append(row_low)
             if cnt != "ALL COUNTS":
                 pct_rows_numeric.append(row_num)
     else:
@@ -455,8 +488,14 @@ def render_count_outcomes_tab(
 
                 row_disp = {"Count": cnt, "PAs" if use_pa_only else "Pitches": tot_c}
                 row_num = {"Count": cnt, "Pitches": tot_c}
+                row_low = {}
                 for p_col in ordered_pitches:
                     p_sub = c_slice[c_slice["pitch_name"] == p_col]
+                    cell_pitches = len(p_sub)
+                    cell_bip = int((p_sub["description"] == "hit_into_play").sum()) if (not p_sub.empty and "description" in p_sub.columns) else 0
+                    row_low[p_col] = (cell_pitches < LOW_SAMPLE_PITCHES) or (
+                        matrix_metric in ("BA", "xwOBAcon") and cell_bip < LOW_SAMPLE_BIP
+                    )
                     if is_usage_mode:
                         val = (len(p_sub) / tot_c * 100.0) if tot_c > 0 else np.nan
                         bench_val = (
@@ -476,30 +515,45 @@ def render_count_outcomes_tab(
                     row_num[p_col] = 0.0 if (is_usage_mode and pd.isna(val)) else val
                     row_disp[p_col] = _fmt_matrix_diff(val, bench_val, metric_kind) if diff_mix_toggle else _fmt_matrix_val(val, metric_kind)
                 pct_rows_display.append(row_disp)
+                pct_rows_low_sample.append(row_low)
                 if cnt != "ALL COUNTS":
                     pct_rows_numeric.append(row_num)
 
     if pct_rows_display:
         mix_tbl_df = pd.DataFrame(pct_rows_display)
         mtx_tip = col_tip(matrix_metric)
-        mtx_overrides = {"Count": st.column_config.TextColumn("Count", width="medium")}
+        mtx_overrides = {"Count": st.column_config.TextColumn("Count", width="medium", help=col_tip("Count"))}
         if mtx_tip:
             for p_col in ordered_pitches:
                 mtx_overrides[p_col] = st.column_config.Column(p_col, help=mtx_tip)
-        col_cfg_mtx = build_dataframe_column_config(
+        col_cfg_mtx = build_column_config(
             mix_tbl_df.columns,
             overrides=mtx_overrides,
         )
+        cue_m1, cue_m2 = st.columns([3.15, 0.85])
+        cue_m1.caption(STAT_TOOLTIP_CUE)
+        with cue_m2:
+            render_stat_key_popover(mix_tbl_df.columns)
         if diff_mix_toggle:
-            styled = mix_tbl_df.style.map(
-                lambda v: _style_funnel_diff_cell(v, metric_kind, metric_higher_better),
-                subset=ordered_pitches,
-            )
+            def _style_matrix_frame(data: pd.DataFrame) -> pd.DataFrame:
+                css = pd.DataFrame("", index=data.index, columns=data.columns)
+                for i, row_low in enumerate(pct_rows_low_sample):
+                    for p_col in ordered_pitches:
+                        if p_col in css.columns:
+                            css.at[data.index[i], p_col] = _style_funnel_diff_cell(
+                                data.at[data.index[i], p_col],
+                                metric_kind,
+                                metric_higher_better,
+                                low_sample=row_low.get(p_col, False),
+                            )
+                return css
+
+            styled = mix_tbl_df.style.apply(_style_matrix_frame, axis=None)
             st.dataframe(styled, width="stretch", hide_index=True, height=495, column_config=col_cfg_mtx)
             if metric_higher_better is None:
-                st.caption(f"Showing **{matrix_metric}** vs. {bench_label} (Blue = higher than benchmark • Red = lower than benchmark).")
+                st.caption(f"Showing **{matrix_metric}** vs. {bench_label} (Blue = higher than benchmark • Red = lower than benchmark; low-sample cells unshaded).")
             else:
-                st.caption(f"Showing **{matrix_metric}** vs. {bench_label} (Green = better for pitcher • Red = worse for pitcher).")
+                st.caption(f"Showing **{matrix_metric}** vs. {bench_label} (Green = better for pitcher • Red = worse for pitcher; low-sample cells unshaded).")
         else:
             st.dataframe(mix_tbl_df, width="stretch", hide_index=True, height=495, column_config=col_cfg_mtx)
 
@@ -536,98 +590,131 @@ def render_count_outcomes_tab(
                 st.pyplot(fig_pmix)
                 plt.close(fig_pmix)
 
-    # Single-count drill-down (full decision-to-damage funnel + BA kept prominent)
+    # Single-count drill-down (100-Pitch Outcome Story + focused 4-view switcher)
     st.divider()
-    st.markdown("**Single-Count Drill-Down (by Pitch Type — Decision Funnel to Damage)**")
+    st.markdown("**Drill Down Into Any Single Count (Usage % & Outcomes by Pitch Type)**")
     st.info(
-        "⚾ **Dugout Read:** Always read **`BA`** right next to **`In-Play%`** and **`xRV/100`** — "
+        "⚾ **Dugout Read:** Always read **`BA`** right next to **`In-Play%`** and **`xRV / 100`** — "
         "a pitch that freezes hitters for strikes 90% of the time can print a `.500` BA on 2% balls in play while still saving runs."
     )
     drill_count = st.selectbox("Inspect Count:", ALL_COUNTS, index=ALL_COUNTS.index("1-2"), key="co_drill")
 
-    mlb_drill_map = {}
-    if show_mlb_cmp and not mlb_all_co.empty:
-        md = mlb_all_co[mlb_all_co["count_str"] == drill_count]
-        md_tot = float(md["pitches"].sum()) if not md.empty else 0.0
-        if md_tot > 0:
-            for p_name, grp_m in md.groupby("pitch_name", observed=True):
-                agg_m = reaggregate_count_outcomes(grp_m)
-                mlb_drill_map[p_name] = {
-                    "in_play_pct": agg_m.get("In-Play%"),
-                    "xrv100": agg_m.get("xRV/100"),
-                }
-
-    p_rows = []
+    # Gather exact per-pitch metrics (prefer sequencing Parquet in Full League / Benchmark mode for exact Hard-Hit/EV split!)
+    drill_by_pitch = pd.DataFrame()
+    tot_p = 0
     if is_full_league:
-        drill_co = all_cnt_co[all_cnt_co["count_str"] == drill_count]
-        tot_p = int(drill_co["pitches"].sum())
-        if tot_p > 0:
-            for p_name, grp in drill_co.groupby("pitch_name", observed=True):
-                st_p = reaggregate_count_outcomes(grp)
-                m_ref = mlb_drill_map.get(p_name)
-                row_d = {
-                    "Pitch Type": p_name,
-                    "Pitches": int(st_p["Pitches"]),
-                    "Thrown%": f"{st_p['Pitches'] / tot_p * 100.0:.1f}%",
-                    "Take%": fmt_pct(st_p.get("Take%")),
-                    "CS%": fmt_pct(st_p.get("CS%")),
-                    "Swing%": fmt_pct(st_p.get("Swing%")),
-                    "Whiff%": fmt_pct(st_p.get("Whiff%")),
-                    "In-Play%": fmt_pct(st_p.get("In-Play%")),
-                }
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} In-Play%"] = fmt_pct(m_ref["in_play_pct"]) if m_ref else "---"
-                row_d.update({
-                    "BA": fmt_avg(st_p["BA"]),
-                    "xBA": fmt_avg(st_p.get("xBA")),
-                    "wOBA": fmt_avg(st_p.get("wOBA")),
-                    "xwOBA": fmt_avg(st_p.get("xwOBA")),
-                    "xwOBAcon": fmt_avg(st_p.get("xwOBAcon")),
-                    "RV/100": fmt_signed(st_p.get("RV/100"), decimals=2),
-                    "xRV/100": fmt_signed(st_p.get("xRV/100"), decimals=2),
-                })
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} xRV/100"] = fmt_signed(m_ref["xrv100"], decimals=2) if m_ref else "---"
-                p_rows.append(row_d)
+        seq_src = league_bundle.get("sequencing", pd.DataFrame())
+        if not seq_src.empty:
+            drill_seq_slice = filter_league_df(
+                seq_src,
+                staff_role_filter=staff_role_filter,
+                staff_hand_filter=staff_hand_filter,
+                batter_hand=co_hand,
+                runners=co_bases,
+                count_str=drill_count,
+            )
+            if not drill_seq_slice.empty:
+                drill_ov, drill_by_pitch = reaggregate_sequencing(drill_seq_slice)
+                tot_p = int(drill_ov["Pitches"])
+        if drill_by_pitch.empty:
+            drill_co = all_cnt_co[all_cnt_co["count_str"] == drill_count]
+            tot_p = int(drill_co["pitches"].sum())
+            if tot_p > 0:
+                p_rows_fb = []
+                for p_name, grp in drill_co.groupby("pitch_name", observed=True):
+                    st_p = reaggregate_count_outcomes(grp)
+                    st_p["Pitch Type"] = p_name
+                    st_p["Usage%"] = st_p["Pitches"] / tot_p * 100.0
+                    p_rows_fb.append(st_p)
+                drill_by_pitch = pd.DataFrame(p_rows_fb).sort_values("Pitches", ascending=False).reset_index(drop=True)
     else:
         drill_all = all_cnt_sub[all_cnt_sub["count_str"] == drill_count]
-        if not drill_all.empty:
-            tot_p = len(drill_all)
+        tot_p = len(drill_all)
+        if tot_p > 0:
+            p_rows_live = []
             for p_name, grp in drill_all.groupby("pitch_name", observed=True):
                 st_p = summarize_pitch_group(grp)
-                m_ref = mlb_drill_map.get(p_name)
-                row_d = {
-                    "Pitch Type": p_name,
-                    "Pitches": int(st_p["Pitches"]),
-                    "Thrown%": f"{st_p['Pitches'] / tot_p * 100.0:.1f}%",
-                    "Take%": fmt_pct(st_p.get("Take%")),
-                    "CS%": fmt_pct(st_p.get("CS%")),
-                    "Swing%": fmt_pct(st_p.get("Swing%")),
-                    "Whiff%": fmt_pct(st_p.get("Whiff%")),
-                    "In-Play%": fmt_pct(st_p.get("In-Play%")),
-                }
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} In-Play%"] = fmt_pct(m_ref["in_play_pct"]) if m_ref else "---"
-                row_d.update({
-                    "BA": fmt_avg(st_p["BA"]),
-                    "xBA": fmt_avg(st_p.get("xBA")),
-                    "wOBA": fmt_avg(st_p.get("wOBA")),
-                    "xwOBA": fmt_avg(st_p.get("xwOBA")),
-                    "xwOBAcon": fmt_avg(st_p.get("xwOBAcon")),
-                    "RV/100": fmt_signed(st_p.get("RV/100"), decimals=2),
-                    "xRV/100": fmt_signed(st_p.get("xRV/100"), decimals=2),
-                })
-                if show_mlb_cmp:
-                    row_d[f"{bench_label} xRV/100"] = fmt_signed(m_ref["xrv100"], decimals=2) if m_ref else "---"
-                p_rows.append(row_d)
+                st_p["Pitch Type"] = p_name
+                st_p["Usage%"] = len(grp) / tot_p * 100.0
+                p_rows_live.append(st_p)
+            drill_by_pitch = pd.DataFrame(p_rows_live).sort_values("Pitches", ascending=False).reset_index(drop=True)
 
-    if not p_rows:
+    if drill_by_pitch.empty or tot_p == 0:
         st.info(f"No pitches found on a **{drill_count}** count with current filters.")
-    else:
-        drill_tbl = pd.DataFrame(p_rows).sort_values("Pitches", ascending=False).reset_index(drop=True)
-        st.dataframe(
-            drill_tbl,
-            width="stretch",
-            hide_index=True,
-            column_config=build_dataframe_column_config(drill_tbl.columns),
-        )
+        return
+
+    # Aligned benchmark per-pitch stats for inline diffs in drill_count
+    bench_drill_by_pitch = pd.DataFrame()
+    if show_mlb_cmp:
+        b_seq = bench_bundle.get("sequencing", pd.DataFrame())
+        if not b_seq.empty:
+            b_seq_slice = filter_league_df(
+                b_seq,
+                staff_role_filter=staff_role_filter,
+                staff_hand_filter=staff_hand_filter,
+                batter_hand=co_hand,
+                runners=co_bases,
+                count_str=drill_count,
+            )
+            if not b_seq_slice.empty:
+                _, bench_drill_by_pitch = reaggregate_sequencing(b_seq_slice)
+        if bench_drill_by_pitch.empty and not mlb_all_co.empty:
+            md = mlb_all_co[mlb_all_co["count_str"] == drill_count]
+            md_tot = float(md["pitches"].sum()) if not md.empty else 0.0
+            if md_tot > 0:
+                b_rows_fb = []
+                for p_name, grp_m in md.groupby("pitch_name", observed=True):
+                    agg_m = reaggregate_count_outcomes(grp_m)
+                    agg_m["Pitch Type"] = p_name
+                    agg_m["Usage%"] = agg_m["Pitches"] / md_tot * 100.0
+                    b_rows_fb.append(agg_m)
+                bench_drill_by_pitch = pd.DataFrame(b_rows_fb).sort_values("Pitches", ascending=False).reset_index(drop=True)
+
+    # 100-Pitch Outcome Story Chart (Plotly) directly above Single-Count Drill-Down table
+    st.markdown(f"**100-Pitch Outcome Story — `{drill_count}` Count**")
+    fig_drill_story, drill_degraded_hh = build_outcome_story_figure(
+        drill_by_pitch,
+        title=f"{drill_count} Count Outcome Split (n={tot_p:,}) — Hover Any Segment for Details",
+    )
+    st.plotly_chart(fig_drill_story, width="stretch", config={"displayModeBar": False})
+    if drill_degraded_hh:
+        st.caption("Note: 95+ mph hard-hit split is unavailable in this pre-aggregated source, so all balls in play are combined.")
+
+    # Focused 4-View Switcher with inline benchmark diffs (zero horizontal clipping)
+    dv_c, dd_c = st.columns([3.1, 1.15])
+    with dv_c:
+        drill_view = render_view_switcher(TAB2_DRILL_VIEWS, key="t2_drill_view")
+    show_drill_diff = False
+    if show_mlb_cmp and not bench_drill_by_pitch.empty:
+        show_drill_diff = dd_c.toggle(f"Show Diff vs. {bench_label}", value=True, key="t2_drill_show_diff")
+
+    drill_tbl, drill_styled, drill_meta = build_pitch_story_table(
+        by_pitch_df=drill_by_pitch,
+        view_name=drill_view,
+        bench_by_pitch_df=bench_drill_by_pitch if show_drill_diff else None,
+        show_diff=show_drill_diff,
+        count_str=drill_count,
+    )
+    dcue_c, dk_c = st.columns([3.15, 0.85])
+    dcue_c.caption(STAT_TOOLTIP_CUE)
+    with dk_c:
+        render_stat_key_popover(drill_tbl.columns)
+
+    st.dataframe(
+        drill_styled,
+        width="stretch",
+        hide_index=True,
+        column_config=build_pitch_table_column_config(drill_tbl.columns, show_diff=show_drill_diff),
+    )
+
+    d_notes = []
+    if drill_view == "100% Pitch Breakdown":
+        d_notes.append("Every pitch thrown is accounted for: `Ball% + Called Strike% + Whiff% (All) + Foul% + In-Play% = 100%`.")
+    if drill_meta["omitted_k_note"]:
+        d_notes.append(f"`K` column hidden on `{drill_count}` (strikeouts only occur with 2 strikes).")
+    if show_drill_diff:
+        d_notes.append(f"Inline diffs compare directly vs. **{bench_label}** (`pp` = percentage points; green = better for pitcher, red = worse).")
+    if drill_meta["has_low_sample"]:
+        d_notes.append(f"`*` Low sample (< {drill_meta['low_sample_pitches']} pitches or < {drill_meta['low_sample_bip']} BIP) — interpret cautiously; strong highlights suppressed.")
+    if d_notes:
+        st.caption(" • ".join(d_notes))

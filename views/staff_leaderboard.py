@@ -4,7 +4,12 @@ import pandas as pd
 import streamlit as st
 
 from src.constants import COUNT_GROUPS, fmt_avg
-from src.glossary import build_dataframe_column_config, col_tip
+from src.glossary import (
+    STAT_TOOLTIP_CUE,
+    build_column_config,
+    col_tip,
+    render_stat_key_popover,
+)
 from src.metrics import (
     compute_leaderboard_league_avg_row,
     filter_league_df,
@@ -310,13 +315,17 @@ def render_staff_leaderboard_tab(
     styled = lb_display.style.format(STYLER_FORMATS, na_rep="---")
     if mlb_avg_row is not None:
         styled = styled.apply(_highlight_bench_row, id_col=id_col, pinned_label=pinned_label, axis=1)
-    col_cfg = build_dataframe_column_config(
+    col_cfg = build_column_config(
         lb_display.columns,
         overrides={
-            id_col: st.column_config.TextColumn(id_col, width="medium"),
+            id_col: st.column_config.TextColumn(id_col, width="medium", help=col_tip(id_col)),
             "Pitches": st.column_config.Column("Pitches", width="medium", help=col_tip("Pitches")),
         },
     )
+    cue_c1, cue_c2 = st.columns([3.15, 0.85])
+    cue_c1.caption(STAT_TOOLTIP_CUE)
+    with cue_c2:
+        render_stat_key_popover(lb_display.columns)
     st.dataframe(
         styled,
         width="stretch",
