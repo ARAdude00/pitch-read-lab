@@ -6,3 +6,5 @@ matplotlib
 seaborn
 lightgbm
 scikit-learn
+pyarrow
+requests

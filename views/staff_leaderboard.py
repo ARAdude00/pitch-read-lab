@@ -1,0 +1,327 @@
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from src.constants import COUNT_GROUPS, fmt_avg
+from src.metrics import (
+    compute_leaderboard_league_avg_row,
+    filter_league_df,
+    reaggregate_leaderboard_table,
+    summarize_bip_data,
+    summarize_pa_group,
+)
+
+SORT_SPEC = {
+    "Pitches (High → Low)": ("Pitches", False),
+    "Runs Saved / 100 (Best → Worst)": ("Runs Saved/100", False),
+    "Whiff% (High → Low)": ("Whiff%", False),
+    "CSW% (High → Low)": ("CSW%", False),
+    "BA Allowed (Low → High)": ("BA", True),
+    "K% (High → Low)": ("K%", False),
+    "Avg Exit Velo (Low → High)": ("Avg EV", True),
+    "Hard-Hit% (Low → High)": ("Hard-Hit%", True),
+}
+
+PCT_COLS = {"Whiff%", "CSW%", "K%", "BB%", "Hard-Hit%", "Barrel%"}
+
+
+def _format_display_table(raw_df: pd.DataFrame, is_team_mode: bool) -> pd.DataFrame:
+    cols = {}
+    if is_team_mode:
+        cols["Team"] = raw_df["Team"]
+    else:
+        cols["Pitcher"] = raw_df["Pitcher"]
+        if "Team" in raw_df.columns:
+            cols["Team"] = raw_df["Team"]
+        cols["Role"] = raw_df["Role"]
+        cols["Throws"] = raw_df["Throws"]
+
+    cols.update({
+        "Pitches": raw_df["Pitches"].astype(int),
+        "PA": raw_df["PA"].astype(int),
+        "BA": raw_df["BA"].round(3),
+        "OBP": raw_df["OBP"].round(3),
+        "K%": (raw_df["K%"] * 100.0).round(1),
+        "BB%": (raw_df["BB%"] * 100.0).round(1),
+        "Whiff%": (raw_df["Whiff%"] * 100.0).round(1),
+        "CSW%": (raw_df["CSW%"] * 100.0).round(1),
+        "Avg EV (mph)": raw_df["Avg EV"].round(1),
+        "Hard-Hit%": (raw_df["Hard-Hit%"] * 100.0).round(1),
+        "Barrel%": (raw_df["Barrel%"] * 100.0).round(1),
+        "Runs Saved/100": raw_df["Runs Saved/100"].round(2),
+        "Primary Pitch": raw_df["Primary Pitch"],
+    })
+    return pd.DataFrame(cols)
+
+
+STYLER_FORMATS = {
+    "Pitches": "{:,}",
+    "PA": "{:,}",
+    "BA": "{:.3f}",
+    "OBP": "{:.3f}",
+    "K%": "{:.1f}%",
+    "BB%": "{:.1f}%",
+    "Whiff%": "{:.1f}%",
+    "CSW%": "{:.1f}%",
+    "Avg EV (mph)": "{:.1f}",
+    "Hard-Hit%": "{:.1f}%",
+    "Barrel%": "{:.1f}%",
+    "Runs Saved/100": "{:+.2f}",
+}
+
+
+def _highlight_bench_row(row: pd.Series, id_col: str, pinned_label: str) -> list[str]:
+    if str(row.get(id_col, "")) == pinned_label:
+        return ["background-color: rgba(76, 120, 168, 0.20); font-weight: 700;" for _ in row]
+    return ["" for _ in row]
+
+
+def _render_leaderboard_chart(
+    chart_df: pd.DataFrame,
+    label_col: str,
+    s_col: str,
+    lb_sort: str,
+    mlb_avg_row: dict | None,
+    is_team_mode: bool,
+    bench_label: str = "MLB Avg",
+    is_team_bench: bool = False,
+) -> None:
+    if chart_df.empty:
+        return
+
+    fig_lb, ax_lb = plt.subplots(figsize=(10.5, max(3.8, len(chart_df) * 0.42)))
+    vals = chart_df[s_col].values.astype(float)
+    is_pct = s_col in PCT_COLS
+    plot_vals = vals * 100.0 if is_pct else vals
+
+    if is_team_mode:
+        bar_colors = ["#4c78a8"] * len(chart_df)
+        title_suffix = ""
+    else:
+        bar_colors = ["#1f77b4" if r == "SP" else "#2ca02c" for r in chart_df["Role"]]
+        title_suffix = "  (Blue = SP | Green = RP)"
+
+    ax_lb.barh(chart_df[label_col], plot_vals, color=bar_colors)
+    ax_lb.invert_yaxis()
+    ax_lb.set_title(f"Top {len(chart_df)} {'Teams' if is_team_mode else 'Pitchers'} — {lb_sort}{title_suffix}")
+    ax_lb.set_xlabel(f"{s_col} (%)" if is_pct else s_col)
+
+    # Dashed vertical benchmark reference line
+    ref_val = None
+    ref_lbl = ""
+    if mlb_avg_row is not None and pd.notna(mlb_avg_row.get(s_col)):
+        if s_col == "Pitches" and is_team_mode:
+            if is_team_bench:
+                ref_val = float(mlb_avg_row["Pitches"])
+                ref_lbl = f"{bench_label} ({int(round(ref_val)):,})"
+            else:
+                ref_val = float(mlb_avg_row["Pitches"]) / 30.0
+                ref_lbl = f"MLB Team Avg ({int(round(ref_val)):,})"
+        elif s_col != "Pitches":
+            ref_val = float(mlb_avg_row[s_col]) * (100.0 if is_pct else 1.0)
+            if s_col == "BA":
+                ref_lbl = f"{bench_label} ({fmt_avg(ref_val)})"
+            elif is_pct:
+                ref_lbl = f"{bench_label} ({ref_val:.1f}%)"
+            elif s_col == "Runs Saved/100":
+                ref_lbl = f"{bench_label} ({ref_val:+.2f})"
+            else:
+                ref_lbl = f"{bench_label} ({ref_val:.1f})"
+        if ref_val is not None:
+            ax_lb.axvline(ref_val, color="#d62728", linestyle="--", linewidth=1.7, label=ref_lbl, zorder=4)
+            ax_lb.legend(loc="lower right", fontsize=8.5, framealpha=0.9)
+
+    min_v = min(0.0, float(np.nanmin(plot_vals)) * 1.18) if len(plot_vals) > 0 else 0.0
+    max_v = max(float(np.nanmax(plot_vals)) * 1.16, 0.01) if len(plot_vals) > 0 else 1.0
+    if ref_val is not None:
+        max_v = max(max_v, ref_val * 1.12)
+        min_v = min(min_v, ref_val * 1.12 if ref_val < 0 else min_v)
+    ax_lb.set_xlim(min_v, max_v)
+
+    max_abs = float(np.nanmax(np.abs(plot_vals))) if len(plot_vals) > 0 else 1.0
+    offset = max(max_abs * 0.015, 0.008)
+    for i, v in enumerate(plot_vals):
+        if s_col == "BA":
+            lbl = fmt_avg(v)
+        elif is_pct:
+            lbl = f"{v:.1f}%"
+        elif s_col == "Runs Saved/100":
+            lbl = f"{v:+.2f}"
+        elif s_col == "Pitches":
+            lbl = f"{int(v):,}"
+        else:
+            lbl = f"{v:.1f}"
+        ax_lb.text(
+            v + (offset if v >= 0 else -offset),
+            i,
+            lbl,
+            va="center",
+            ha="left" if v >= 0 else "right",
+            fontsize=8.4,
+            fontweight="bold",
+        )
+    plt.tight_layout()
+    st.pyplot(fig_lb)
+    plt.close(fig_lb)
+
+
+def render_staff_leaderboard_tab(
+    df: pd.DataFrame,
+    entity_label: str,
+    season_label: str,
+    scope_mode: str,
+    is_full_league: bool,
+    league_bundle: dict,
+    bench_bundle: dict,
+    compare_enabled: bool,
+    staff_role_filter: str | None = None,
+    staff_hand_filter: str | None = None,
+) -> None:
+    if scope_mode != "Team Pitching Staff":
+        st.info(
+            "Switch **Analyze** in the left sidebar to **Team Pitching Staff** to load **All MLB (Full League)** "
+            "or any MLB club's pitching roster, filter by Starters/Relievers or RHP/LHP, and compare side-by-side here."
+        )
+        return
+
+    st.subheader(f"{entity_label} — Pitching Staff Leaderboard ({season_label})")
+    st.caption("Compare and sort across pitch mix, whiff rate, batting average, exit data, and Runs Saved / 100.")
+
+    is_team_mode = False
+    if is_full_league:
+        lb_mode = st.radio(
+            "Leaderboard Mode:",
+            ["All 30 MLB Teams", "All Qualified MLB Pitchers"],
+            horizontal=True,
+            key="lb_full_mode",
+        )
+        is_team_mode = lb_mode == "All 30 MLB Teams"
+
+    sf1, sf2, sf3, sf4 = st.columns([1.2, 1.4, 1.4, 1.2])
+    lb_hand = sf1.selectbox("vs Batter Hand", ["All", "R", "L"], key="lb_hand")
+    lb_count = sf2.selectbox("Count Leverage", COUNT_GROUPS, key="lb_count")
+    lb_sort = sf3.selectbox("Sort By", list(SORT_SPEC.keys()), key="lb_sort")
+
+    if is_full_league and is_team_mode:
+        min_p_lb = sf4.slider("Min Pitches", min_value=100, max_value=15000, value=1000, step=100, key="lb_min_p_team")
+    elif is_full_league:
+        min_p_lb = sf4.slider("Min Pitches", min_value=50, max_value=3000, value=250, step=50, key="lb_min_p_mlb")
+    else:
+        min_p_lb = sf4.slider("Min Pitches", min_value=10, max_value=500, value=100, step=10, key="lb_min_p")
+
+    if is_full_league:
+        src_tbl = league_bundle["team_staff_summary"] if is_team_mode else league_bundle["pitcher_leaderboard"]
+        filtered_src = filter_league_df(
+            src_tbl,
+            staff_role_filter=staff_role_filter,
+            staff_hand_filter=staff_hand_filter,
+            batter_hand=lb_hand,
+            count_grp=lb_count,
+        )
+        lb_raw = reaggregate_leaderboard_table(
+            filtered_src,
+            entity_col="pitching_team" if is_team_mode else "pitcher",
+            min_pitches=min_p_lb,
+        )
+    else:
+        lb_df = df
+        if lb_hand != "All":
+            lb_df = lb_df[lb_df["stand"] == lb_hand]
+        if lb_count != "All Counts":
+            lb_df = lb_df[lb_df["count_grp"] == lb_count]
+
+        staff_rows = []
+        for (_, pname), grp in lb_df.groupby(["pitcher", "pitcher_name"], observed=True):
+            if len(grp) < min_p_lb:
+                continue
+            pa_st = summarize_pa_group(grp[grp["is_pa_end"]])
+            bip_st = summarize_bip_data(grp)
+            sw = int(grp["is_swing"].sum())
+            wh = int(grp["is_whiff"].sum())
+            vc_p = grp["pitch_name"].value_counts()
+            top_p = f"{vc_p.index[0]} ({vc_p.iloc[0] / len(grp) * 100:.0f}%)"
+            role_mode = grp["role_code"].mode().iloc[0] if "role_code" in grp.columns else "RP"
+            hand_mode = grp["p_throws"].mode().iloc[0] if not grp["p_throws"].mode().empty else "R"
+
+            staff_rows.append({
+                "Pitcher": pname,
+                "Role": role_mode,
+                "Throws": hand_mode,
+                "Pitches": len(grp),
+                "PA": pa_st["PA"],
+                "BA": pa_st["BA"],
+                "OBP": pa_st["OBP"],
+                "K%": pa_st["K%"],
+                "BB%": pa_st["BB%"],
+                "Whiff%": (wh / sw) if sw > 0 else np.nan,
+                "CSW%": float(grp["is_csw"].mean()),
+                "Avg EV": bip_st["Avg_EV"],
+                "Hard-Hit%": bip_st["HardHit%"],
+                "Barrel%": bip_st["Barrel%"],
+                "Runs Saved/100": float(grp["pitcher_rv"].mean() * 100) if grp["pitcher_rv"].notna().any() else np.nan,
+                "Primary Pitch": top_p,
+            })
+        lb_raw = pd.DataFrame(staff_rows)
+
+    if lb_raw.empty:
+        st.info(f"No {'teams' if is_team_mode else 'pitchers'} met the minimum of {min_p_lb:,} pitches under these filters. Lower the Min Pitches slider above.")
+        return
+
+    s_col, s_asc = SORT_SPEC[lb_sort]
+    lb_raw = lb_raw.sort_values(s_col, ascending=s_asc, na_position="last").reset_index(drop=True)
+
+    bench_label = bench_bundle.get("bench_label", "MLB Avg")
+    pinned_label = bench_bundle.get("pinned_label", "⚾ MLB LEAGUE AVG")
+    pinned_team_code = bench_bundle.get("pinned_team_code", "MLB")
+    is_team_bench = bench_bundle.get("is_team_benchmark", False)
+
+    # Pinned benchmark row aligned to exact same Role/Throws/Hand/Count filters
+    mlb_avg_row = None
+    if compare_enabled and bench_bundle.get("has_data", False):
+        bench_team_slice = filter_league_df(
+            bench_bundle["team_staff_summary"],
+            staff_role_filter=staff_role_filter,
+            staff_hand_filter=staff_hand_filter,
+            batter_hand=lb_hand,
+            count_grp=lb_count,
+        )
+        mlb_avg_row = compute_leaderboard_league_avg_row(
+            bench_team_slice,
+            is_team_mode=is_team_mode,
+            pinned_label=pinned_label,
+            pinned_team_code=pinned_team_code,
+        )
+
+    table_raw = lb_raw.copy()
+    if mlb_avg_row is not None:
+        pinned = {c: mlb_avg_row.get(c, np.nan) for c in table_raw.columns}
+        if not is_team_mode and "Team" not in table_raw.columns:
+            pinned.pop("Team", None)
+        table_raw = pd.concat([pd.DataFrame([pinned]), table_raw], ignore_index=True)
+
+    lb_display = _format_display_table(table_raw, is_team_mode=is_team_mode)
+    id_col = "Team" if is_team_mode else "Pitcher"
+    styled = lb_display.style.format(STYLER_FORMATS, na_rep="---")
+    if mlb_avg_row is not None:
+        styled = styled.apply(_highlight_bench_row, id_col=id_col, pinned_label=pinned_label, axis=1)
+    st.dataframe(
+        styled,
+        width="stretch",
+        hide_index=True,
+        height=540,
+        column_config={id_col: st.column_config.TextColumn(id_col, width="medium")},
+    )
+
+    chart_limit = 30 if (is_full_league and is_team_mode) else 12
+    chart_df = lb_raw.dropna(subset=[s_col]).head(chart_limit).copy()
+    _render_leaderboard_chart(
+        chart_df=chart_df,
+        label_col=id_col,
+        s_col=s_col,
+        lb_sort=lb_sort,
+        mlb_avg_row=mlb_avg_row,
+        is_team_mode=is_team_mode,
+        bench_label=bench_label,
+        is_team_bench=is_team_bench,
+    )

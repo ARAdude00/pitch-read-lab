@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+*.egg-info/
+.streamlit/secrets.toml
+
+# Explicitly track pre-aggregated league Parquet baselines
+!data/
+!data/league/
+!data/league/*.parquet
