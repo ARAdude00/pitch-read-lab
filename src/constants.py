@@ -202,6 +202,69 @@ LEAGUE_PARQUET_FILES = {
     "pitcher_leaderboard": "league_pitcher_leaderboard.parquet",
 }
 
+OPTIONAL_LEAGUE_PARQUET_FILES = {
+    "team_count_pitch": "league_team_count_pitch.parquet",
+}
+
+MLB_DIVISIONS: dict[str, list[str]] = {
+    "AL West": ["ATH", "HOU", "LAA", "SEA", "TEX"],
+    "AL Central": ["CWS", "CLE", "DET", "KC", "MIN"],
+    "AL East": ["BAL", "BOS", "NYY", "TB", "TOR"],
+    "NL West": ["AZ", "COL", "LAD", "SD", "SF"],
+    "NL Central": ["CHC", "CIN", "MIL", "PIT", "STL"],
+    "NL East": ["ATL", "MIA", "NYM", "PHI", "WSH"],
+}
+
+TEAM_TO_DIVISION: dict[str, str] = {
+    team: div for div, teams in MLB_DIVISIONS.items() for team in teams
+}
+
+PITCH_SHORT_CODES: dict[str, str] = {
+    "4-Seam Fastball": "FF",
+    "Sinker": "SI",
+    "Cutter": "FC",
+    "Slider": "SL",
+    "Sweeper": "ST",
+    "Slurve": "SV",
+    "Curveball": "CU",
+    "Knuckle Curve": "KC",
+    "Changeup": "CH",
+    "Split-Finger": "FS",
+    "Other": "OTH",
+}
+
+PITCH_TILE_LABELS: dict[str, str] = {
+    "4-Seam Fastball": "4-SEAM",
+    "Sinker": "SINKER",
+    "Cutter": "CUTTER",
+    "Slider": "SLIDER",
+    "Sweeper": "SWEEPER",
+    "Slurve": "SLURVE",
+    "Curveball": "CURVE",
+    "Knuckle Curve": "K-CURVE",
+    "Changeup": "CHANGEUP",
+    "Split-Finger": "SPLITTER",
+    "Other": "OTHER",
+}
+
+COUNT_LEVERAGE_ROWS: dict[str, list[str]] = {
+    "0-0": ["0-0"],
+    "Ahead": ["0-1", "0-2", "1-2"],
+    "Even": ["1-1", "2-2"],
+    "Behind": ["1-0", "2-0", "2-1", "3-0", "3-1"],
+    "3-2": ["3-2"],
+}
+
+COUNT_PILL_TO_COUNTS: dict[str, list[str]] = {
+    "All": ALL_COUNTS,
+    "0-0": ["0-0"],
+    "Ahead": ["0-1", "0-2", "1-2"],
+    "Even": ["1-1", "2-2"],
+    "Behind": ["1-0", "2-0", "2-1", "3-0", "3-1"],
+    "2-Strike": ["0-2", "1-2", "2-2", "3-2"],
+    "3-Ball": ["3-0", "3-1", "3-2"],
+}
+
 
 def normalize_team_code(code: str) -> str:
     """Normalize franchise relocation codes (Athletics OAK -> ATH)."""

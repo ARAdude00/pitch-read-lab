@@ -32,6 +32,14 @@ from src.metrics import (
 )
 
 
+TAB3_DEFAULTS = {
+    "balls": 0,
+    "strikes": 0,
+    "bases": "Any",
+    "score_basis_index": 0,
+}
+
+
 def render_optimal_call_tab(
     df: pd.DataFrame,
     entity_label: str,
@@ -152,8 +160,8 @@ def render_optimal_call_tab(
 
     o1, o2, o3, o4 = st.columns(4)
     opt_hand = o1.selectbox("Batter Hand (Platoon Split)", ["R", "L", "All"], index=default_hand_idx, key="opt_hand")
-    opt_balls = o2.selectbox("Balls", [0, 1, 2, 3], index=1, key="opt_balls")
-    opt_strikes = o3.selectbox("Strikes", [0, 1, 2], index=2, key="opt_strikes")
+    opt_balls = o2.selectbox("Balls", [0, 1, 2, 3], index=0, key="opt_balls")
+    opt_strikes = o3.selectbox("Strikes", [0, 1, 2], index=0, key="opt_strikes")
     opt_bases = o4.selectbox("Base State", ["Any", "Bases Empty", "Runners On", "RISP (2nd/3rd)"], key="opt_bases")
 
     if is_full_league:

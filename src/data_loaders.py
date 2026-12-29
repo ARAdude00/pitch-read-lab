@@ -15,6 +15,7 @@ from sklearn.preprocessing import StandardScaler
 from src.constants import (
     LEAGUE_DATA_DIR,
     LEAGUE_PARQUET_FILES,
+    OPTIONAL_LEAGUE_PARQUET_FILES,
     PA_EVENTS,
     SAVANT_HEADERS,
     SAVANT_STATCAST_COLS,
@@ -370,7 +371,7 @@ def enrich_statcast_df(df: pd.DataFrame, keep_sort_ids: bool = False) -> pd.Data
     return df
 
 
-@st.cache_data(show_spinner="Downloading Statcast pitch data...", ttl=86400, max_entries=4)
+@st.cache_data(show_spinner="Downloading Statcast pitch data...", ttl=86400, max_entries=1)
 def load_pitcher_data(
     last_name: str,
     first_name: str,
@@ -451,8 +452,7 @@ def _fetch_team_chunk(team_code: str, yr: int, d1: str, d2: str) -> pd.DataFrame
     return chunk
 
 
-@st.cache_data(show_spinner="Downloading full team pitching staff Statcast data...", ttl=86400, max_entries=5)
-def load_team_pitching_data(team_code: str, years_tuple: tuple[int, ...]) -> pd.DataFrame:
+def _load_team_pitching_data_impl(team_code: str, years_tuple: tuple[int, ...]) -> pd.DataFrame:
     tasks = []
     for yr in years_tuple:
         # Handle Athletics team code change (OAK in 2024 -> ATH in 2025+)
@@ -485,13 +485,19 @@ def load_team_pitching_data(team_code: str, years_tuple: tuple[int, ...]) -> pd.
     return out
 
 
-@st.cache_data(show_spinner="Loading benchmark team Statcast data...", ttl=86400, max_entries=5)
+@st.cache_data(show_spinner="Downloading full team pitching staff Statcast data...", ttl=86400, max_entries=1)
+def load_team_pitching_data(team_code: str, years_tuple: tuple[int, ...]) -> pd.DataFrame:
+    return _load_team_pitching_data_impl(team_code, years_tuple)
+
+
+@st.cache_data(show_spinner="Loading benchmark team Statcast data...", ttl=86400, max_entries=1)
 def load_team_benchmark_bundle(team_code: str, years_tuple: tuple[int, ...]) -> dict:
     """Build compact pre-aggregated benchmark tables from a specific MLB team's pitching staff."""
     from src.metrics import build_benchmark_tables_from_pitch_df
 
-    team_df = load_team_pitching_data(team_code, years_tuple)
+    team_df = _load_team_pitching_data_impl(team_code, years_tuple)
     bundle = build_benchmark_tables_from_pitch_df(team_df)
+    del team_df
     _release_memory()
     return bundle
 
@@ -552,6 +558,7 @@ def _load_league_parquet_bundle_impl(
         "location_sample": pd.DataFrame(),
         "team_staff_summary": pd.DataFrame(),
         "pitcher_leaderboard": pd.DataFrame(),
+        "team_count_pitch": pd.DataFrame(),
     }
 
     if missing_files:
@@ -595,10 +602,21 @@ def _load_league_parquet_bundle_impl(
             bundle["missing_files"].append(path.name)
             return empty_result
 
+    for opt_key, opt_fname in OPTIONAL_LEAGUE_PARQUET_FILES.items():
+        opt_path = base_dir / opt_fname
+        if opt_path.exists():
+            try:
+                bundle[opt_key] = _read_parquet_low_mem(opt_path, avail_set)
+                _release_memory()
+            except Exception:
+                bundle[opt_key] = pd.DataFrame()
+        else:
+            bundle[opt_key] = pd.DataFrame()
+
     return bundle
 
 
-@st.cache_data(show_spinner=False, ttl=3600, max_entries=2)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=1)
 def load_league_parquet_bundle(
     years_tuple: tuple[int, ...],
     data_dir: str | None = None,
@@ -610,7 +628,7 @@ def load_league_parquet_bundle(
 @st.cache_data(
     show_spinner="Downloading live MLB Statcast batter profiles & clustering archetypes...",
     ttl=86400,
-    max_entries=4,
+    max_entries=1,
 )
 def load_statcast_batter_profiles(years_tuple: tuple[int, ...]):
     arsenal_frames = []

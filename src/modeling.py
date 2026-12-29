@@ -4,9 +4,10 @@ import streamlit as st
 from sklearn.metrics import accuracy_score, log_loss
 
 
-@st.cache_resource(show_spinner="Training next-pitch prediction model...", max_entries=3)
+@st.cache_resource(show_spinner="Training next-pitch prediction model...", max_entries=1)
 def train_pitch_model(cache_key: str, df: pd.DataFrame):
     import lightgbm as lgb
+    from src.data_loaders import _release_memory
 
     if df.empty:
         return None
@@ -56,6 +57,7 @@ def train_pitch_model(cache_key: str, df: pd.DataFrame):
         num_leaves=15,
         min_child_samples=20,
         subsample_for_bin=5000,
+        n_jobs=2,
         random_state=42,
         verbose=-1,
     )
@@ -69,6 +71,10 @@ def train_pitch_model(cache_key: str, df: pd.DataFrame):
     top2 = np.mean([y in np.argsort(p)[-2:] for y, p in zip(y_test, probs)]) * 100
     ll = log_loss(y_test, probs, labels=list(range(len(classes))))
     naive_acc = (y_test == train_df["target"].mode()[0]).mean() * 100
+    test_n = len(test_df)
+
+    del model_df, train_df, test_df, probs, preds, y_test
+    _release_memory()
 
     return {
         "clf": clf,
@@ -76,7 +82,7 @@ def train_pitch_model(cache_key: str, df: pd.DataFrame):
         "cat_cols": cat_cols,
         "categories": categories,
         "metrics": {
-            "test_n": len(test_df),
+            "test_n": test_n,
             "naive_acc": naive_acc,
             "top1": top1,
             "top2": top2,

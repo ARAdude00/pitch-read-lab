@@ -10,6 +10,7 @@ from src.constants import (
     filter_df_by_role_and_hand,
 )
 from src.data_loaders import (
+    _release_memory,
     load_league_parquet_bundle,
     load_pitcher_data,
     load_team_benchmark_bundle,
@@ -17,6 +18,7 @@ from src.data_loaders import (
 )
 from src.glossary import open_dugout_translator_dialog, render_glossary_content
 from views.coach_vs_model import render_coach_vs_model_tab
+from views.command_board import render_command_board_tab
 from views.count_outcomes import render_count_outcomes_tab
 from views.optimal_call import render_optimal_call_tab
 from views.sequencing import render_sequencing_tab
@@ -71,7 +73,7 @@ with st.expander("📖 How to Use This Tool (Quick Guide)", expanded=False):
         **1. Choose Scope (Left Sidebar):** Switch between **Individual Pitcher** and **Team Pitching Staff**.
         Select **All MLB (Full League)** for instant pre-aggregated league baselines across all 30 clubs, or pick any team to slice by **Starters vs. Relievers**, **RHP vs. LHP**, or specific arms.
 
-        **2. Comparison Benchmark (Sidebar Selector):** Compare any pitcher or team against **MLB League Average** (instant Parquet baselines), any **Specific MLB Team** pitching staff (e.g., `LAD Staff`), or select **Off**. Active benchmarks drive KPI deltas, dashed reference curves, pitch usage markers, and pinned benchmark rows across all 5 tabs.
+        **2. Comparison Benchmark (Sidebar Selector):** Compare any pitcher or team against **MLB League Average** (instant Parquet baselines), any **Specific MLB Team** pitching staff (e.g., `LAD Staff`), or select **Off**. Active benchmarks drive KPI deltas, dashed reference curves, pitch usage markers, and pinned benchmark rows across all 6 tabs.
 
         **3. Tab 1 — Sequencing Lab:** See what a pitcher, team, or MLB throws in any count, base state, or after a specific previous pitch & height — plus **Whiff%**, **In-Play%**, **BA**, **xwOBA**, **xwOBAcon**, **xRV/100**, and **Ball-in-Play Exit Data**.
 
@@ -82,6 +84,8 @@ with st.expander("📖 How to Use This Tool (Quick Guide)", expanded=False):
         **6. Tab 4 — Coach vs. Model:** Compare your pitch read against the LightGBM tendency model and see where the pitcher/team breaks benchmark probabilities.
 
         **7. Tab 5 — Staff Leaderboard:** Compare every arm on a team staff (or all 30 MLB teams / qualified pitchers) across `BA`, `OBP`, `xwOBA`, `xRV/100`, `Runs Saved/100`, and contact quality.
+
+        **8. Tab 6 — Command Board:** Finviz-style dark-mode interactive heat-tile matrix + companion ranked diverging bar chart uniting **Counts, Pitch Selection (`Usage %`), and Outcomes** across `Count × Pitch`, `Players`, and `30 Teams` lenses with click-to-drill-down.
         """
     )
     if st.toggle(
@@ -334,12 +338,13 @@ else:
 
 active_bench = {**bench_base, **bench_meta}
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Sequencing Lab",
     "📋 Count Outcomes (BA / Outs)",
     "🧠 Optimal Pitch Call (v2 Matchup)",
     "🎯 Coach vs. Model",
     "👥 Staff Leaderboard",
+    "🟩 Command Board",
 ])
 
 with tab1:
@@ -411,3 +416,20 @@ with tab5:
         staff_role_filter=staff_role_filter,
         staff_hand_filter=staff_hand_filter,
     )
+
+with tab6:
+    render_command_board_tab(
+        df=df,
+        entity_label=entity_label,
+        season_label=season_label,
+        scope_mode=scope_mode,
+        is_full_league=is_full_league,
+        pitch_list=pitch_list,
+        league_bundle=league_bundle,
+        bench_bundle=active_bench,
+        compare_enabled=compare_enabled,
+        staff_role_filter=staff_role_filter,
+        staff_hand_filter=staff_hand_filter,
+    )
+
+_release_memory()

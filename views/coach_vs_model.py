@@ -10,6 +10,41 @@ from src.metrics import compute_league_tendency_probs
 from src.modeling import predict_situation_probs, train_pitch_model
 
 
+TAB4_DEFAULTS = {
+    "balls": 0,
+    "strikes": 0,
+    "outs": 0,
+    "base_state": "Bases Empty",
+    "tto": "1st",
+    "pitch_number": 1,
+    "prev_pitch": "First Pitch of AB",
+    "prev_height": "First Pitch of AB",
+    "prev_result": "First Pitch of AB",
+}
+
+
+def check_tab4_first_pitch_mismatch(
+    balls: int,
+    strikes: int,
+    pitch_number: int,
+    prev_pitch: str,
+    prev_height: str = "",
+    prev_result: str = "",
+) -> str | None:
+    """Return a concise inline heads-up if mid-count inputs are submitted with First Pitch of AB."""
+    is_mid_count = int(balls) != 0 or int(strikes) != 0 or int(pitch_number) > 1
+    has_first_pitch_prev = any(
+        val == "First Pitch of AB" for val in (prev_pitch, prev_height, prev_result)
+    )
+    if is_mid_count and has_first_pitch_prev:
+        return (
+            "Heads-up: You submitted a mid-count situation "
+            f"({int(balls)}-{int(strikes)}, Pitch #{int(pitch_number)}) while a Previous Pitch field is still "
+            "**First Pitch of AB**. Update **Previous Pitch** (and Height/Result / **Pitch #**) for an accurate mid-count read."
+        )
+    return None
+
+
 def render_coach_vs_model_tab(
     df: pd.DataFrame,
     entity_label: str,
@@ -49,31 +84,31 @@ def render_coach_vs_model_tab(
     with st.form("coach_vs_model_form"):
         f1, f2, f3, f4 = st.columns(4)
         m_hand = f1.selectbox("Batter Hand", ["R", "L"], index=1)
-        m_balls = f2.selectbox("Balls", [0, 1, 2, 3], index=1)
-        m_strikes = f3.selectbox("Strikes", [0, 1, 2], index=2)
-        m_outs = f4.selectbox("Outs", [0, 1, 2], index=1)
+        m_balls = f2.selectbox("Balls", [0, 1, 2, 3], index=0)
+        m_strikes = f3.selectbox("Strikes", [0, 1, 2], index=0)
+        m_outs = f4.selectbox("Outs", [0, 1, 2], index=0)
 
         f5, f6, f7, f8 = st.columns(4)
         m_runners = f5.selectbox(
             "Base State",
             ["Bases Empty", "1st Only", "RISP (2nd)", "RISP (2nd & 3rd)", "Bases Loaded"],
-            index=2,
+            index=0,
         )
-        m_tto = f6.selectbox("Times Thru Order", ["1st", "2nd", "3rd+"], index=1, help=col_tip("TTO"))
+        m_tto = f6.selectbox("Times Thru Order", ["1st", "2nd", "3rd+"], index=0, help=col_tip("TTO"))
         m_opp = f7.selectbox("Opponent", sorted(cats["opp_team"]))
-        m_pnum = f8.slider("Pitch # in At-Bat", min_value=1, max_value=10, value=4)
+        m_pnum = f8.slider("Pitch # in At-Bat", min_value=1, max_value=10, value=1)
 
         f9, f10, f11 = st.columns(3)
         prev_p_cats = sorted(cats["prev_pitch"])
-        def_p = prev_p_cats.index("4-Seam Fastball") if "4-Seam Fastball" in prev_p_cats else 0
+        def_p = prev_p_cats.index("First Pitch of AB") if "First Pitch of AB" in prev_p_cats else 0
         m_prev_p = f9.selectbox("Previous Pitch", prev_p_cats, index=def_p)
 
         prev_h_cats = sorted(cats["prev_height"])
-        def_h = prev_h_cats.index("Up / Elevated") if "Up / Elevated" in prev_h_cats else 0
+        def_h = prev_h_cats.index("First Pitch of AB") if "First Pitch of AB" in prev_h_cats else 0
         m_prev_h = f10.selectbox("Previous Pitch Height", prev_h_cats, index=def_h)
 
         prev_r_cats = sorted(cats["prev_result"])
-        def_r = prev_r_cats.index("Foul") if "Foul" in prev_r_cats else 0
+        def_r = prev_r_cats.index("First Pitch of AB") if "First Pitch of AB" in prev_r_cats else 0
         m_prev_r = f11.selectbox("Previous Pitch Result", prev_r_cats, index=def_r)
 
         st.divider()
@@ -84,6 +119,11 @@ def render_coach_vs_model_tab(
         submitted = st.form_submit_button("🎯 Reveal Model Prediction", type="primary", width="stretch")
 
     if submitted:
+        mismatch_msg = check_tab4_first_pitch_mismatch(
+            m_balls, m_strikes, m_pnum, m_prev_p, m_prev_h, m_prev_r
+        )
+        if mismatch_msg:
+            st.warning(mismatch_msg)
         r1 = 1 if m_runners in ("1st Only", "Bases Loaded") else 0
         r2 = 1 if m_runners in ("RISP (2nd)", "RISP (2nd & 3rd)", "Bases Loaded") else 0
         r3 = 1 if m_runners in ("RISP (2nd & 3rd)", "Bases Loaded") else 0

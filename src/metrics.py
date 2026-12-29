@@ -11,6 +11,7 @@ from src.constants import (
     HIT_EVENTS,
     K_EVENTS,
     PITCH_COL_TO_NAME,
+    PITCH_SHORT_CODES,
     SF_EVENTS,
     SH_EVENTS,
     apply_base_filter,
@@ -1187,9 +1188,9 @@ def compute_league_tendency_probs(
     return pd.Series(dtype=float), 0, "insufficient"
 
 
-def _compute_primary_pitch_str(row_sums: pd.Series, total_pitches: int) -> str:
+def _compute_primary_pitch_meta(row_sums: pd.Series, total_pitches: int) -> tuple[str, str, float]:
     if total_pitches <= 0:
-        return "---"
+        return "---", "---", 0.0
     best_name = "---"
     best_n = -1
     for col, pname in PITCH_COL_TO_NAME.items():
@@ -1199,8 +1200,38 @@ def _compute_primary_pitch_str(row_sums: pd.Series, total_pitches: int) -> str:
                 best_n = val
                 best_name = pname
     if best_n <= 0:
-        return "---"
-    return f"{best_name} ({best_n / total_pitches * 100.0:.0f}%)"
+        return "---", "---", 0.0
+    pct = best_n / total_pitches * 100.0
+    short = PITCH_SHORT_CODES.get(best_name, best_name[:2].upper())
+    return f"{best_name} ({pct:.0f}%)", f"{short} {pct:.0f}%", pct
+
+
+def _compute_primary_pitch_str(row_sums: pd.Series, total_pitches: int) -> str:
+    label, _, _ = _compute_primary_pitch_meta(row_sums, total_pitches)
+    return label
+
+
+def compute_pitch_filter_usage_from_pc(row: pd.Series | dict, pitch_filter: str) -> tuple[float, int]:
+    """Compute (usage_pct_100, filtered_pitch_count) from additive pc_* columns for any pitch filter."""
+    total_p = int(row.get("Pitches", row.get("pitches", 0)) or 0)
+    if total_p <= 0:
+        return np.nan, 0
+    if not pitch_filter or pitch_filter == "All Pitches":
+        return 100.0, total_p
+    matched = 0
+    for col, pname in PITCH_COL_TO_NAME.items():
+        if col not in row:
+            continue
+        val = int(row.get(col, 0) or 0)
+        if pitch_filter == "Fastballs" and pitch_family(pname) == "Fastball":
+            matched += val
+        elif pitch_filter == "Breaking" and pitch_family(pname) == "Breaking":
+            matched += val
+        elif pitch_filter == "Offspeed" and pitch_family(pname) == "Offspeed":
+            matched += val
+        elif pname == pitch_filter:
+            matched += val
+    return (matched / total_p * 100.0), matched
 
 
 def _compute_leaderboard_row_metrics(r: pd.Series) -> dict:
@@ -1209,8 +1240,10 @@ def _compute_leaderboard_row_metrics(r: pd.Series) -> dict:
     ab = int(r.get("ab", 0))
     hits = int(r.get("hits", 0))
     tb = int(r.get("tb", 0))
+    outs = int(r.get("outs", 0))
     bb = int(r.get("bb", 0))
     hbp = int(r.get("hbp", 0))
+    hr = int(r.get("hr", 0))
     sf = int(r.get("sf", 0))
     ks = int(r.get("k", 0))
     swings = int(r.get("swings", 0))
@@ -1219,8 +1252,9 @@ def _compute_leaderboard_row_metrics(r: pd.Series) -> dict:
     takes = int(r["takes"]) if "takes" in r else max(0, pitches - swings)
     called_strikes = int(r["called_strikes"]) if "called_strikes" in r else max(0, csw - whiffs)
     balls_thrown = int(r["balls_thrown"]) if "balls_thrown" in r else max(0, takes - called_strikes)
-    fouls = int(r.get("fouls", 0))
     bip = int(r.get("bip", 0))
+    fouls_eff = int(r["fouls"]) if "fouls" in r else max(0, swings - whiffs - bip)
+    strike_n = called_strikes + whiffs + fouls_eff + bip
     ev_n = int(r.get("ev_n", 0))
     b_valid = int(r.get("barrel_n_valid", 0))
     xba_n = int(r.get("xba_n", 0))
@@ -1230,15 +1264,36 @@ def _compute_leaderboard_row_metrics(r: pd.Series) -> dict:
     rv_n = int(r.get("rv_n", 0))
     xrv_sum = float(r["xrv_sum"]) if "xrv_sum" in r else float(r.get("rv_sum", 0.0))
     xrv_n = int(r["xrv_n"]) if "xrv_n" in r else rv_n
+    has_hard_hit = "hard_hit_n" in r
+    hard_hit_n = int(r["hard_hit_n"]) if has_hard_hit else None
 
     obp_d = ab + bb + hbp + sf
     whiff_rate = (whiffs / swings) if swings > 0 else np.nan
+    avg_ev = (float(r.get("ev_sum", 0.0)) / ev_n) if ev_n > 0 else np.nan
     rv100 = (float(r.get("rv_sum", 0.0)) / rv_n * 100.0) if rv_n > 0 else np.nan
     xrv100 = (xrv_sum / xrv_n * 100.0) if xrv_n > 0 else np.nan
+    primary_str, primary_tag, primary_pct = _compute_primary_pitch_meta(r, pitches)
 
-    return {
+    out = {
         "Pitches": pitches,
         "PA": pa,
+        "AB": ab,
+        "Hits": hits,
+        "Outs": outs,
+        "K": ks,
+        "BB": bb,
+        "HBP": hbp,
+        "HR": hr,
+        "Takes": takes,
+        "CalledStrikes": called_strikes,
+        "BallsThrown": balls_thrown,
+        "Swings": swings,
+        "Whiffs": whiffs,
+        "Fouls": fouls_eff,
+        "BIP": bip,
+        "CSW": csw,
+        "HardHit_N": hard_hit_n,
+        "Has_HardHit": has_hard_hit,
         "BA": (hits / ab) if ab > 0 else np.nan,
         "OBP": ((hits + bb + hbp) / obp_d) if obp_d > 0 else np.nan,
         "SLG": (tb / ab) if ab > 0 else np.nan,
@@ -1246,25 +1301,35 @@ def _compute_leaderboard_row_metrics(r: pd.Series) -> dict:
         "BB%": (bb / pa) if pa > 0 else np.nan,
         "Take%": (takes / pitches) if pitches > 0 else np.nan,
         "CS%": (called_strikes / pitches) if pitches > 0 else np.nan,
+        "Called Strike%": (called_strikes / pitches) if pitches > 0 else np.nan,
         "Ball%": (balls_thrown / pitches) if pitches > 0 else np.nan,
+        "Strike%": (strike_n / pitches) if pitches > 0 else np.nan,
         "Swing%": (swings / pitches) if pitches > 0 else np.nan,
         "Whiff%": whiff_rate,
         "Whiff/Swing%": whiff_rate,
-        "Foul%": (fouls / pitches) if (pitches > 0 and "fouls" in r) else np.nan,
+        "Whiff% (All)": (whiffs / pitches) if pitches > 0 else np.nan,
+        "Foul%": (fouls_eff / pitches) if (pitches > 0 and ("fouls" in r or swings > 0)) else np.nan,
         "In-Play%": (bip / pitches) if (pitches > 0 and "bip" in r) else np.nan,
         "CSW%": (csw / pitches) if pitches > 0 else np.nan,
         "xBA": (float(r.get("xba_sum", 0.0)) / xba_n) if xba_n > 0 else np.nan,
         "wOBA": (float(r.get("woba_sum", 0.0)) / woba_denom) if woba_denom > 0 else np.nan,
         "xwOBA": (float(r.get("xwoba_sum", 0.0)) / xwoba_denom) if xwoba_denom > 0 else np.nan,
         "xwOBAcon": (float(r.get("xwobacon_sum", 0.0)) / xwobacon_n) if xwobacon_n > 0 else np.nan,
-        "Avg EV": (float(r.get("ev_sum", 0.0)) / ev_n) if ev_n > 0 else np.nan,
-        "Hard-Hit%": (int(r.get("hard_hit_n", 0)) / ev_n) if ev_n > 0 else np.nan,
+        "Avg EV": avg_ev,
+        "Avg_EV": avg_ev,
+        "Hard-Hit%": (hard_hit_n / ev_n) if (has_hard_hit and ev_n > 0) else np.nan,
         "Barrel%": (int(r.get("barrel_n", 0)) / b_valid) if b_valid > 0 else np.nan,
         "Runs Saved/100": rv100,
         "RV/100": rv100,
         "xRV/100": xrv100,
-        "Primary Pitch": _compute_primary_pitch_str(r, pitches),
+        "Primary Pitch": primary_str,
+        "Primary Pitch Tag": primary_tag,
+        "Primary Pitch %": primary_pct,
     }
+    for pc_col in PITCH_COL_TO_NAME:
+        if pc_col in r:
+            out[pc_col] = int(r[pc_col])
+    return out
 
 
 def reaggregate_leaderboard_table(
@@ -1670,6 +1735,27 @@ def downcast_additive_table(tbl: pd.DataFrame) -> pd.DataFrame:
     return tbl
 
 
+def build_team_count_pitch_from_flags(flags: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate additive flags into compact team x count x pitch rows (< 5 MB for 3 MLB seasons)."""
+    if flags.empty:
+        return pd.DataFrame()
+    co_spec, _, _ = get_additive_agg_specs()
+    tcp_spec = {
+        **co_spec,
+        "ev_sum": ("ev_sum", "sum"),
+        "ev_n": ("ev_n", "sum"),
+        "hard_hit_n": ("hard_hit_n", "sum"),
+        "barrel_n": ("barrel_n", "sum"),
+        "barrel_n_valid": ("barrel_n_valid", "sum"),
+    }
+    tcp_keys = [
+        "season", "pitching_team", "staff_role", "p_throws", "stand",
+        "base_bucket", "count_str", "pitch_name",
+    ]
+    present_keys = [k for k in tcp_keys if k in flags.columns]
+    return downcast_additive_table(flags.groupby(present_keys, as_index=False, observed=True).agg(**tcp_spec))
+
+
 def build_benchmark_tables_from_pitch_df(df: pd.DataFrame) -> dict:
     """Aggregate an enriched pitch-level DataFrame into the same schema as league_bundle."""
     empty_out = {
@@ -1678,11 +1764,13 @@ def build_benchmark_tables_from_pitch_df(df: pd.DataFrame) -> dict:
         "count_outcomes": pd.DataFrame(),
         "sequencing": pd.DataFrame(),
         "team_staff_summary": pd.DataFrame(),
+        "team_count_pitch": pd.DataFrame(),
     }
     if df.empty:
         return empty_out
 
-    work = df[df["count_str"].astype(str).isin(ALL_COUNTS)].copy()
+    mask = df["count_str"].astype(str).isin(ALL_COUNTS)
+    work = df if bool(mask.all()) else df.loc[mask]
     if work.empty:
         return empty_out
 
@@ -1700,6 +1788,7 @@ def build_benchmark_tables_from_pitch_df(df: pd.DataFrame) -> dict:
 
     team_keys = ["season", "pitching_team", "staff_role", "p_throws", "stand", "count_grp"]
     team_sum = downcast_additive_table(flags.groupby(team_keys, as_index=False, observed=True).agg(**lb_spec))
+    tcp = build_team_count_pitch_from_flags(flags)
 
     return {
         "has_data": True,
@@ -1707,4 +1796,5 @@ def build_benchmark_tables_from_pitch_df(df: pd.DataFrame) -> dict:
         "count_outcomes": co,
         "sequencing": seq,
         "team_staff_summary": team_sum,
+        "team_count_pitch": tcp,
     }

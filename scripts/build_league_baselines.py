@@ -30,11 +30,13 @@ from src.constants import (
     ALL_COUNTS,
     LEAGUE_DATA_DIR,
     LEAGUE_PARQUET_FILES,
+    OPTIONAL_LEAGUE_PARQUET_FILES,
     SAVANT_HEADERS,
     SAVANT_STATCAST_COLS,
 )
 from src.data_loaders import enrich_statcast_df
 from src.metrics import (
+    build_team_count_pitch_from_flags,
     downcast_additive_table,
     get_additive_agg_specs,
     prepare_additive_pitch_flags,
@@ -280,6 +282,14 @@ def build_season_tables(df: pd.DataFrame, season: int, sample_per_season: int = 
     }
 
 
+def build_team_count_pitch_table(df: pd.DataFrame, season: int) -> pd.DataFrame:
+    """Build compact team x count x pitch additive summary (< 5 MB across 3 MLB seasons)."""
+    work = df[df["count_str"].isin(ALL_COUNTS)].copy()
+    work["season"] = np.int16(season)
+    flags = prepare_additive_pitch_flags(work, include_pitcher_cols=False)
+    return build_team_count_pitch_from_flags(flags)
+
+
 def merge_and_write_parquet(
     new_tables_by_key: dict[str, list[pd.DataFrame]],
     built_seasons: list[int],
@@ -290,7 +300,12 @@ def merge_and_write_parquet(
     total_bytes = 0
     print("\nWriting Parquet files to:", output_dir, flush=True)
 
-    for key, fname in LEAGUE_PARQUET_FILES.items():
+    active_files = dict(LEAGUE_PARQUET_FILES)
+    for opt_k, opt_fname in OPTIONAL_LEAGUE_PARQUET_FILES.items():
+        if new_tables_by_key.get(opt_k):
+            active_files[opt_k] = opt_fname
+
+    for key, fname in active_files.items():
         path = output_dir / fname
         parts: list[pd.DataFrame] = []
         if not overwrite_all and path.exists():
@@ -299,7 +314,7 @@ def merge_and_write_parquet(
                 existing = existing[~existing["season"].isin(built_seasons)].copy()
             if not existing.empty:
                 parts.append(existing)
-        parts.extend(new_tables_by_key[key])
+        parts.extend(new_tables_by_key.get(key, []))
         if not parts:
             print(f"  [skip] {fname} (no rows)", flush=True)
             continue
@@ -340,6 +355,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--chunk-days", type=int, default=4, help="Date window size in days per Savant request.")
     parser.add_argument("--sample-per-season", type=int, default=18000, help="Stratified location sample size per season.")
     parser.add_argument("--overwrite-all", action="store_true", help="Replace existing Parquet files instead of merging seasons.")
+    parser.add_argument("--skip-team-count-pitch", action="store_true", help="Skip generating optional league_team_count_pitch.parquet.")
     return parser.parse_args()
 
 
@@ -348,7 +364,8 @@ def main() -> int:
     seasons = sorted(set(args.seasons))
     t_start = time.time()
 
-    new_tables_by_key: dict[str, list[pd.DataFrame]] = {k: [] for k in LEAGUE_PARQUET_FILES}
+    all_keys = {**LEAGUE_PARQUET_FILES, **OPTIONAL_LEAGUE_PARQUET_FILES}
+    new_tables_by_key: dict[str, list[pd.DataFrame]] = {k: [] for k in all_keys}
     built_seasons: list[int] = []
 
     for yr in seasons:
@@ -364,6 +381,10 @@ def main() -> int:
 
         print(f"  [{yr}] Building 5 pre-aggregated tables (after plate_x/z filter: {len(enriched):,} pitches)...", flush=True)
         tables = build_season_tables(enriched, season=yr, sample_per_season=args.sample_per_season)
+        if not args.skip_team_count_pitch:
+            tcp_tbl = build_team_count_pitch_table(enriched, season=yr)
+            if not tcp_tbl.empty:
+                tables["team_count_pitch"] = tcp_tbl
         del enriched
         gc.collect()
 

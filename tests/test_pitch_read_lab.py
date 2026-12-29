@@ -862,3 +862,228 @@ def test_inline_diff_zero_extra_columns_and_small_sample_guardrails():
     assert "K" in df_12.columns
     assert meta_12["omitted_k_note"] is False
 
+
+def test_tabs_1_3_4_zero_zero_defaults_and_safeguards():
+    """Tabs 1, 3, and 4 default to 0-0 first pitch of AB with auto-sync & inline mismatch safeguards."""
+    from views.coach_vs_model import TAB4_DEFAULTS, check_tab4_first_pitch_mismatch
+    from views.optimal_call import TAB3_DEFAULTS
+    from views.sequencing import TAB1_DEFAULTS, sync_tab1_first_pitch_filters
+
+    # Tab 1 defaults
+    assert TAB1_DEFAULTS["batter_hand"] == "All"
+    assert TAB1_DEFAULTS["balls"] == "0"
+    assert TAB1_DEFAULTS["strikes"] == "0"
+    assert TAB1_DEFAULTS["outs"] == "Any"
+    assert TAB1_DEFAULTS["bases"] == "Any"
+    assert TAB1_DEFAULTS["tto"] == "Any"
+    assert TAB1_DEFAULTS["prev_pitch"] == "First Pitch of AB"
+    assert TAB1_DEFAULTS["prev_height"] == "Any"
+    assert TAB1_DEFAULTS["prev_result"] == "Any"
+    assert TAB1_DEFAULTS["opp_team"] == "All"
+
+    # Tab 1 auto-reset when balls/strikes move off 0-0
+    state = {
+        "t1_balls": "0",
+        "t1_strikes": "0",
+        "t1_prev_p": "First Pitch of AB",
+        "t1_prev_h": "First Pitch of AB",
+        "t1_prev_r": "First Pitch of AB",
+        "_t1_last_count": ("0", "0"),
+    }
+    assert sync_tab1_first_pitch_filters(state) is False
+    assert state["t1_prev_p"] == "First Pitch of AB"
+
+    state["t1_balls"] = "1"
+    state["t1_strikes"] = "2"
+    assert sync_tab1_first_pitch_filters(state) is True
+    assert state["t1_prev_p"] == "Any"
+    assert state["t1_prev_h"] == "Any"
+    assert state["t1_prev_r"] == "Any"
+    assert state["_t1_prev_auto_reset"] is True
+    assert state["_t1_last_count"] == ("1", "2")
+
+    # Switching while already non-0-0 without changing count does NOT clobber intentional user pick
+    state["t1_prev_p"] = "First Pitch of AB"
+    assert sync_tab1_first_pitch_filters(state) is False
+    assert state["t1_prev_p"] == "First Pitch of AB"
+
+    # Tab 3 defaults
+    assert TAB3_DEFAULTS["balls"] == 0
+    assert TAB3_DEFAULTS["strikes"] == 0
+    assert TAB3_DEFAULTS["bases"] == "Any"
+    assert TAB3_DEFAULTS["score_basis_index"] == 0
+
+    # Tab 4 defaults & inline mismatch safeguard
+    assert TAB4_DEFAULTS == {
+        "balls": 0,
+        "strikes": 0,
+        "outs": 0,
+        "base_state": "Bases Empty",
+        "tto": "1st",
+        "pitch_number": 1,
+        "prev_pitch": "First Pitch of AB",
+        "prev_height": "First Pitch of AB",
+        "prev_result": "First Pitch of AB",
+    }
+    assert check_tab4_first_pitch_mismatch(0, 0, 1, "First Pitch of AB", "First Pitch of AB", "First Pitch of AB") is None
+    assert check_tab4_first_pitch_mismatch(1, 2, 4, "4-Seam Fastball", "Up / Elevated", "Foul") is None
+    warn_cnt = check_tab4_first_pitch_mismatch(1, 2, 1, "First Pitch of AB", "Middle", "Ball")
+    assert warn_cnt is not None and "First Pitch of AB" in warn_cnt
+    warn_pnum = check_tab4_first_pitch_mismatch(0, 0, 3, "4-Seam Fastball", "First Pitch of AB", "Foul")
+    assert warn_pnum is not None and "Pitch #3" in warn_pnum
+
+
+def test_command_board_polarity_damping_sorting_and_fallbacks(tmp_path: Path):
+    """Test Tab 6 color polarity, small-sample slate damping, sorting across 3 lenses, ranked bar fig, and Parquet fallbacks."""
+    from scripts.build_league_baselines import build_team_count_pitch_table, merge_and_write_parquet
+    from views.command_board import (
+        COMMAND_HERO_METRICS,
+        build_count_pitch_tiles,
+        build_players_tiles,
+        build_ranked_bar_figure,
+        build_teams_tiles,
+        compute_finviz_tile_color,
+        is_low_sample_tile,
+        render_command_board_html,
+        sort_command_tiles,
+    )
+
+    def _rgb(h: str) -> tuple[int, int, int]:
+        h = h.lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+    # Higher-is-better polarity: xRV/100, RV/100, Whiff/Swing%, CSW%, Strike%
+    for m, good_v, bad_v in (
+        ("xRV / 100", 2.0, -2.0),
+        ("RV / 100", 1.8, -1.8),
+        ("Whiff/Swing%", 0.38, 0.12),
+        ("CSW%", 0.36, 0.20),
+        ("Strike%", 0.72, 0.56),
+    ):
+        g = compute_finviz_tile_color(good_v, m, pitches=50, bip=20)
+        r = compute_finviz_tile_color(bad_v, m, pitches=50, bip=20)
+        gr, gg, _ = _rgb(g["bg_hex"])
+        rr, rg, _ = _rgb(r["bg_hex"])
+        assert gg > gr and g["norm_score"] > 0, f"{m} good should be green: {g}"
+        assert rr > rg and r["norm_score"] < 0, f"{m} bad should be red: {r}"
+
+    # Lower-is-better polarity: BA, xwOBAcon, In-Play%, Avg EV
+    for m, good_v, bad_v in (
+        ("BA", 0.165, 0.320),
+        ("xwOBAcon", 0.280, 0.450),
+        ("In-Play%", 0.095, 0.260),
+        ("Avg EV", 84.5, 92.5),
+    ):
+        g = compute_finviz_tile_color(good_v, m, pitches=50, bip=20)
+        r = compute_finviz_tile_color(bad_v, m, pitches=50, bip=20)
+        gr, gg, _ = _rgb(g["bg_hex"])
+        rr, rg, _ = _rgb(r["bg_hex"])
+        assert gg > gr and g["norm_score"] > 0, f"{m} lower should be green: {g}"
+        assert rr > rg and r["norm_score"] < 0, f"{m} higher should be red: {r}"
+
+    # Benchmark-diff polarity flips cleanly around bench_val
+    bd_good = compute_finviz_tile_color(0.200, "BA", bench_val=0.250, use_bench_diff=True, pitches=40, bip=15)
+    bd_bad = compute_finviz_tile_color(0.300, "BA", bench_val=0.250, use_bench_diff=True, pitches=40, bip=15)
+    assert bd_good["norm_score"] > 0 and bd_bad["norm_score"] < 0
+
+    # Small-sample neutral slate damping (< 15 pitches everywhere, < 10 BIP on BA/xwOBAcon/Avg EV)
+    assert is_low_sample_tile(14, 14, "xRV / 100") is True
+    assert is_low_sample_tile(15, 0, "xRV / 100") is False
+    for bm in ("BA", "xwOBAcon", "Avg EV"):
+        low_bip = compute_finviz_tile_color(0.500 if bm != "Avg EV" else 98.0, bm, pitches=40, bip=9)
+        assert low_bip["bg_hex"] == "#2d3342" and low_bip["is_low_sample"] is True
+    low_p = compute_finviz_tile_color(5.0, "xRV / 100", pitches=12, bip=12)
+    assert low_p["bg_hex"] == "#2d3342" and low_p["is_low_sample"] is True
+
+    # Build synthetic league bundle WITHOUT team_count_pitch -> verify fallback notes
+    en_2026 = enrich_statcast_df(_make_synthetic_raw_statcast(2026, n_games=6))
+    tables = build_season_tables(en_2026, season=2026, sample_per_season=100)
+    bundle_no_tcp = {
+        "has_data": True,
+        "count_outcomes": tables["count_outcomes"],
+        "sequencing": tables["sequencing"],
+        "team_staff_summary": tables["team_staff_summary"],
+        "pitcher_leaderboard": tables["pitcher_leaderboard"],
+        "team_count_pitch": pd.DataFrame(),
+    }
+
+    # Lens 1: Count x Pitch (live pitcher + full league)
+    cp_live, _ = build_count_pitch_tiles(
+        df=en_2026, league_bundle=bundle_no_tcp, bench_bundle=bundle_no_tcp,
+        is_full_league=False, row_mode="Rows = Pitch Type", compare_enabled=True,
+    )
+    assert not cp_live.empty
+    cp_sorted_best = sort_command_tiles(cp_live, "Best → Worst", "BA", "Count × Pitch")
+    cp_sorted_usage = sort_command_tiles(cp_live, "Usage %", "xRV / 100", "Count × Pitch")
+    cp_sorted_vol = sort_command_tiles(cp_live, "Volume (n)", "xRV / 100", "Count × Pitch")
+    cp_sorted_cnt = sort_command_tiles(cp_live, "Count Order", "xRV / 100", "Count × Pitch")
+    assert cp_sorted_usage["Usage%"].iloc[0] >= cp_sorted_usage["Usage%"].iloc[-1]
+    assert cp_sorted_vol["Pitches"].iloc[0] >= cp_sorted_vol["Pitches"].iloc[-1]
+    assert cp_sorted_cnt["CountOrder"].is_monotonic_increasing
+    assert len(cp_sorted_best) == len(cp_live)
+
+    # Flush-left HTML check (no 4-space-indented lines triggering Markdown <pre>)
+    html_out = render_command_board_html(
+        cp_sorted_best, "Count × Pitch", "Rows = Pitch Type", "xRV / 100", "Best → Worst", True, "MLB Avg"
+    )
+    assert "cb-wall" in html_out and "cb-badge" in html_out
+    assert not any(line.startswith("    ") for line in html_out.splitlines())
+
+    # Ranked diverging bar figure: reversed x-axis for lower-is-better BA so green is ALWAYS right
+    fig_ba = build_ranked_bar_figure(cp_live, "BA", use_bench_diff=False, bench_label="MLB Avg")
+    assert fig_ba.layout.xaxis.range[0] > fig_ba.layout.xaxis.range[1]
+    fig_xrv = build_ranked_bar_figure(cp_live, "xRV / 100", use_bench_diff=False, bench_label="MLB Avg")
+    assert fig_xrv.layout.xaxis.range[0] < fig_xrv.layout.xaxis.range[1]
+
+    # Lens 2: Players (Full League leaderboard fallback note on pitch/exact count filter)
+    pl_tiles, pl_notes = build_players_tiles(
+        df=en_2026, league_bundle=bundle_no_tcp, bench_bundle=bundle_no_tcp,
+        scope_mode="Team Pitching Staff", is_full_league=True,
+        count_pill="Ahead", pitch_filter="Fastballs", min_pitches=1,
+    )
+    assert not pl_tiles.empty
+    assert len(pl_notes) >= 1
+    pl_sorted = sort_command_tiles(pl_tiles, "Volume (n)", "xRV / 100", "Players")
+    assert pl_sorted["Pitches"].iloc[0] >= pl_sorted["Pitches"].iloc[-1]
+
+    # Lens 3: 30 Teams graceful fallback without league_team_count_pitch.parquet
+    tm_fb, tm_notes = build_teams_tiles(
+        df=en_2026, league_bundle=bundle_no_tcp, bench_bundle=bundle_no_tcp,
+        count_pill="All", exact_count="1-2", pitch_filter="Slider",
+    )
+    assert not tm_fb.empty
+    assert any("fallback" in n.lower() for n in tm_notes)
+    tm_sorted = sort_command_tiles(tm_fb, "Usage %", "xRV / 100", "30 Teams")
+    assert tm_sorted["Usage%"].iloc[0] >= tm_sorted["Usage%"].iloc[-1]
+
+    # Verify optional league_team_count_pitch.parquet helper round-trip & exact loading
+    tcp_tbl = build_team_count_pitch_table(en_2026, season=2026)
+    assert not tcp_tbl.empty and int(tcp_tbl["pitches"].sum()) == len(en_2026)
+    all_tables = {**{k: [v] for k, v in tables.items()}, "team_count_pitch": [tcp_tbl]}
+    merge_and_write_parquet(all_tables, [2026], tmp_path, overwrite_all=True)
+    loaded = _load_league_parquet_bundle_impl((2026,), data_dir=tmp_path)
+    assert loaded["has_data"] is True
+    assert not loaded["team_count_pitch"].empty
+    tm_exact, tm_exact_notes = build_teams_tiles(
+        df=en_2026, league_bundle=loaded, bench_bundle=loaded,
+        count_pill="All", exact_count="0-0", pitch_filter="All Pitches",
+    )
+    assert not tm_exact.empty and len(tm_exact_notes) == 0
+    assert len(COMMAND_HERO_METRICS) == 11
+
+
+def test_command_board_glossary_tooltips_resolve():
+    """Every Command Board Hero Metric and label resolves cleanly in col_tip."""
+    from views.command_board import COMMAND_HERO_METRICS
+
+    labels = list(COMMAND_HERO_METRICS) + [
+        "Thrown %", "Take%", "CS%", "Pitches", "BIP",
+        "Weak BIP", "Hard BIP", "Called Strike", "Whiff",
+        "Foul", "Ball / HBP", "Count Leverage", "MLB Division", "Top Pitch",
+        "xRV / 100 vs. LAD Staff", "RV / 100 vs. MLB Avg",
+    ]
+    for lbl in labels:
+        tip = col_tip(lbl)
+        assert tip and len(tip.strip()) >= 15, f"Missing/short Command Board tooltip for {lbl!r}: {tip!r}"
+
+

@@ -1,3 +1,5 @@
+from collections.abc import MutableMapping
+
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
@@ -32,6 +34,47 @@ from src.outcome_story import (
     render_view_switcher,
 )
 
+TAB1_DEFAULTS = {
+    "batter_hand": "All",
+    "balls": "0",
+    "strikes": "0",
+    "outs": "Any",
+    "bases": "Any",
+    "tto": "Any",
+    "prev_pitch": "First Pitch of AB",
+    "prev_height": "Any",
+    "prev_result": "Any",
+    "opp_team": "All",
+}
+
+
+def sync_tab1_first_pitch_filters(state: MutableMapping) -> bool:
+    """Auto-reset First Pitch of AB previous-pitch filters to Any when count leaves 0-0."""
+    balls = str(state.get("t1_balls", TAB1_DEFAULTS["balls"]))
+    strikes = str(state.get("t1_strikes", TAB1_DEFAULTS["strikes"]))
+    cur_count = (balls, strikes)
+    last_count = state.get("_t1_last_count", (TAB1_DEFAULTS["balls"], TAB1_DEFAULTS["strikes"]))
+    changed = False
+    if cur_count == ("0", "0"):
+        state["_t1_prev_auto_reset"] = False
+    elif cur_count != last_count:
+        for prev_key in ("t1_prev_p", "t1_prev_h", "t1_prev_r"):
+            if state.get(prev_key) == "First Pitch of AB":
+                state[prev_key] = "Any"
+                changed = True
+        if changed:
+            state["_t1_prev_auto_reset"] = True
+    state["_t1_last_count"] = cur_count
+    return changed
+
+
+def _on_t1_count_change() -> None:
+    sync_tab1_first_pitch_filters(st.session_state)
+
+
+def _on_t1_prev_change() -> None:
+    st.session_state["_t1_prev_auto_reset"] = False
+
 
 def render_sequencing_tab(
     df: pd.DataFrame,
@@ -64,32 +107,50 @@ def render_sequencing_tab(
 
     disabled_note = "Not segmented in pre-aggregated Full League mode." if is_full_league else None
 
+    prev_p_opts = ["Any", "First Pitch of AB"] + pitch_list
+    if "t1_prev_p" in st.session_state and st.session_state["t1_prev_p"] not in prev_p_opts:
+        cur_c = (
+            str(st.session_state.get("t1_balls", TAB1_DEFAULTS["balls"])),
+            str(st.session_state.get("t1_strikes", TAB1_DEFAULTS["strikes"])),
+        )
+        st.session_state["t1_prev_p"] = "First Pitch of AB" if cur_c == ("0", "0") else "Any"
+    if "t1_opp" in st.session_state and st.session_state["t1_opp"] not in opp_list:
+        st.session_state["t1_opp"] = "All"
+
+    sync_tab1_first_pitch_filters(st.session_state)
+
     st.markdown("**Game Situation**")
     r1c1, r1c2, r1c3, r1c4, r1c5, r1c6 = st.columns(6)
-    batter_hand = r1c1.selectbox("Batter Hand", ["All", "R", "L"], key="t1_hand")
-    balls = r1c2.selectbox("Balls", ["Any", "0", "1", "2", "3"], index=2, key="t1_balls")
-    strikes = r1c3.selectbox("Strikes", ["Any", "0", "1", "2"], index=3, key="t1_strikes")
-    outs = r1c4.selectbox("Outs", ["Any", "0", "1", "2"], key="t1_outs", disabled=is_full_league, help=disabled_note)
-    runners = r1c5.selectbox("Bases", ["Any", "Bases Empty", "Runners On", "RISP (2nd/3rd)"], key="t1_bases")
-    tto = r1c6.selectbox("Times Thru Order", ["Any", "1st", "2nd", "3rd+"], key="t1_tto", disabled=is_full_league, help=disabled_note or col_tip("TTO"))
+    batter_hand = r1c1.selectbox("Batter Hand", ["All", "R", "L"], index=0, key="t1_hand")
+    balls = r1c2.selectbox("Balls", ["Any", "0", "1", "2", "3"], index=1, key="t1_balls", on_change=_on_t1_count_change)
+    strikes = r1c3.selectbox("Strikes", ["Any", "0", "1", "2"], index=1, key="t1_strikes", on_change=_on_t1_count_change)
+    outs = r1c4.selectbox("Outs", ["Any", "0", "1", "2"], index=0, key="t1_outs", disabled=is_full_league, help=disabled_note)
+    runners = r1c5.selectbox("Bases", ["Any", "Bases Empty", "Runners On", "RISP (2nd/3rd)"], index=0, key="t1_bases")
+    tto = r1c6.selectbox("Times Thru Order", ["Any", "1st", "2nd", "3rd+"], index=0, key="t1_tto", disabled=is_full_league, help=disabled_note or col_tip("TTO"))
 
     st.markdown("**Previous Pitch & Matchup Context**")
     r2c1, r2c2, r2c3, r2c4 = st.columns(4)
-    prev_p_opts = ["Any", "First Pitch of AB"] + pitch_list
-    default_prev = prev_p_opts.index("4-Seam Fastball") if "4-Seam Fastball" in prev_p_opts else 0
-    prev_pitch = r2c1.selectbox("Previous Pitch", prev_p_opts, index=default_prev, key="t1_prev_p")
+    default_prev = prev_p_opts.index("First Pitch of AB") if "First Pitch of AB" in prev_p_opts else 0
+    prev_pitch = r2c1.selectbox("Previous Pitch", prev_p_opts, index=default_prev, key="t1_prev_p", on_change=_on_t1_prev_change)
     prev_height = r2c2.selectbox(
         "Previous Pitch Height",
         ["Any", "Up / Elevated", "Middle", "Down / Low", "First Pitch of AB"],
-        index=1 if default_prev > 0 else 0,
+        index=0,
         key="t1_prev_h",
+        on_change=_on_t1_prev_change,
     )
     prev_result = r2c3.selectbox(
         "Previous Pitch Result",
         ["Any", "Ball", "Called Strike", "Whiff", "Foul", "First Pitch of AB"],
+        index=0,
         key="t1_prev_r",
+        on_change=_on_t1_prev_change,
     )
-    opp_team = r2c4.selectbox("Opponent Team", opp_list, key="t1_opp", disabled=is_full_league, help=disabled_note)
+    opp_team = r2c4.selectbox("Opponent Team", opp_list, index=0, key="t1_opp", disabled=is_full_league, help=disabled_note)
+
+    st.session_state["_t1_last_count"] = (balls, strikes)
+    if st.session_state.get("_t1_prev_auto_reset", False):
+        st.caption("ℹ️ Auto-switched Previous Pitch filter from **First Pitch of AB** to **Any** for non-`0-0` count.")
 
     # Compute entity metrics & mix
     sub = pd.DataFrame()
