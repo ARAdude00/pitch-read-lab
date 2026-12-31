@@ -85,7 +85,7 @@ with st.expander("📖 How to Use This Tool (Quick Guide)", expanded=False):
 
         **7. Tab 5 — Staff Leaderboard:** Compare every arm on a team staff (or all 30 MLB teams / qualified pitchers) across `BA`, `OBP`, `xwOBA`, `xRV/100`, `Runs Saved/100`, and contact quality.
 
-        **8. Tab 6 — Command Board:** Finviz-style dark-mode interactive heat-tile matrix + companion ranked diverging bar chart uniting **Counts, Pitch Selection (`Usage %`), and Outcomes** across `Count × Pitch`, `Players`, and `30 Teams` lenses with click-to-drill-down.
+        **8. Tab 6 — Command Center:** Finviz-style dark-mode heat wall starting with all 12 individual counts (`0-0` to `3-2`), **BA** default green/red grading (plus `Color / Grade By` advanced metrics), explicit **Overall Strike% vs. MLB Avg**, pitch-type drill-downs, `Compare Pitchers` (2–4 arms side-by-side), `Players`, and `30 Teams` lenses.
         """
     )
     if st.toggle(
@@ -344,7 +344,7 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "🧠 Optimal Pitch Call (v2 Matchup)",
     "🎯 Coach vs. Model",
     "👥 Staff Leaderboard",
-    "🟩 Command Board",
+    "🟩 Command Center",
 ])
 
 with tab1:
@@ -417,6 +417,7 @@ with tab5:
         staff_hand_filter=staff_hand_filter,
     )
 
+team_staff_df = df if (scope_mode == "Team Pitching Staff" and not is_full_league) else None
 with tab6:
     render_command_board_tab(
         df=df,
@@ -430,6 +431,9 @@ with tab6:
         compare_enabled=compare_enabled,
         staff_role_filter=staff_role_filter,
         staff_hand_filter=staff_hand_filter,
+        team_df=team_staff_df,
+        start_dt=start_dt,
+        end_dt=end_dt,
     )
 
 _release_memory()

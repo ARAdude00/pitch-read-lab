@@ -1069,7 +1069,10 @@ def test_command_board_polarity_damping_sorting_and_fallbacks(tmp_path: Path):
         count_pill="All", exact_count="0-0", pitch_filter="All Pitches",
     )
     assert not tm_exact.empty and len(tm_exact_notes) == 0
-    assert len(COMMAND_HERO_METRICS) == 11
+    assert COMMAND_HERO_METRICS == [
+        "BA", "xRV/100", "xwOBA", "xwOBAcon", "Strike%", "CSW%", "Whiff%", "In-Play%",
+    ]
+    assert COMMAND_HERO_METRICS[0] == "BA"
 
 
 def test_command_board_glossary_tooltips_resolve():
@@ -1081,9 +1084,257 @@ def test_command_board_glossary_tooltips_resolve():
         "Weak BIP", "Hard BIP", "Called Strike", "Whiff",
         "Foul", "Ball / HBP", "Count Leverage", "MLB Division", "Top Pitch",
         "xRV / 100 vs. LAD Staff", "RV / 100 vs. MLB Avg",
+        "Strike% vs. Count Avg", "Overall Strike%", "All Pitches Strike%",
+        "All Pitches", "All Pitches (Baseline)", "⚾ All Pitches (Baseline)",
+        "Strike %", "BA (Default)", "Best in Count",
     ]
     for lbl in labels:
         tip = col_tip(lbl)
         assert tip and len(tip.strip()) >= 15, f"Missing/short Command Board tooltip for {lbl!r}: {tip!r}"
+
+
+def test_overall_all_pitches_strike_baseline_and_vs_count_avg_deltas():
+    """Verify CS% + Swing% == 1 - Ball% == Strike% baseline, zero-sum weighted deltas, baseline row, and low-sample damping."""
+    from src.metrics import compute_count_strike_baseline_and_deltas
+    from views.command_board import build_count_pitch_tiles
+
+    bp = pd.DataFrame([
+        {
+            "Pitch Type": "4-Seam Fastball", "Pitches": 60, "Usage%": 60.0,
+            "CalledStrikes": 12, "Swings": 30, "Whiffs": 8, "Fouls": 12, "BIP": 10, "BallsThrown": 18, "CSW": 20,
+            "CS%": 0.20, "Called Strike%": 0.20, "Swing%": 0.50, "Ball%": 0.30, "Strike%": 0.70,
+            "Whiff/Swing%": 8 / 30, "Whiff%": 8 / 30, "Whiff% (All)": 8 / 60, "Foul%": 0.20, "In-Play%": 10 / 60, "CSW%": 20 / 60,
+            "PA": 10, "AB": 10, "Hits": 2, "Outs": 8, "K": 0, "BB": 0, "HBP": 0, "HR": 0,
+            "BA": 0.200, "xwOBA": 0.280, "RV/100": 1.0, "xRV/100": 1.2,
+        },
+        {
+            "Pitch Type": "Slider", "Pitches": 30, "Usage%": 30.0,
+            "CalledStrikes": 3, "Swings": 12, "Whiffs": 5, "Fouls": 3, "BIP": 4, "BallsThrown": 15, "CSW": 8,
+            "CS%": 0.10, "Called Strike%": 0.10, "Swing%": 0.40, "Ball%": 0.50, "Strike%": 0.50,
+            "Whiff/Swing%": 5 / 12, "Whiff%": 5 / 12, "Whiff% (All)": 5 / 30, "Foul%": 0.10, "In-Play%": 4 / 30, "CSW%": 8 / 30,
+            "PA": 4, "AB": 4, "Hits": 1, "Outs": 3, "K": 0, "BB": 0, "HBP": 0, "HR": 0,
+            "BA": 0.250, "xwOBA": 0.300, "RV/100": 0.4, "xRV/100": 0.6,
+        },
+        {
+            "Pitch Type": "Changeup", "Pitches": 10, "Usage%": 10.0,  # < 15 low sample
+            "CalledStrikes": 1, "Swings": 7, "Whiffs": 2, "Fouls": 3, "BIP": 2, "BallsThrown": 2, "CSW": 3,
+            "CS%": 0.10, "Called Strike%": 0.10, "Swing%": 0.70, "Ball%": 0.20, "Strike%": 0.80,
+            "Whiff/Swing%": 2 / 7, "Whiff%": 2 / 7, "Whiff% (All)": 0.20, "Foul%": 0.30, "In-Play%": 0.20, "CSW%": 0.30,
+            "PA": 2, "AB": 2, "Hits": 1, "Outs": 1, "K": 0, "BB": 0, "HBP": 0, "HR": 0,
+            "BA": 0.500, "xwOBA": 0.450, "RV/100": -1.5, "xRV/100": -1.0,
+        },
+    ])
+
+    baseline, enriched = compute_count_strike_baseline_and_deltas(bp)
+    expected_strike = (16 + 49) / 100.0  # 0.65
+    assert baseline["Strike%"] == pytest.approx(expected_strike, abs=1e-6)
+    assert baseline["CS%"] + baseline["Swing%"] == pytest.approx(baseline["Strike%"], abs=1e-6)
+    assert 1.0 - baseline["Ball%"] == pytest.approx(baseline["Strike%"], abs=1e-6)
+    assert baseline["Pitch Type"] == "⚾ All Pitches (Baseline)"
+
+    # Weighted sum of Strike% vs. Count Avg deltas equals 0.0
+    weighted_sum = float((enriched["Strike%_vs_Count_Avg_pp"] * enriched["Pitches"]).sum())
+    assert weighted_sum == pytest.approx(0.0, abs=1e-6)
+    ff_pp = float(enriched.loc[enriched["Pitch Type"] == "4-Seam Fastball", "Strike%_vs_Count_Avg_pp"].iloc[0])
+    sl_pp = float(enriched.loc[enriched["Pitch Type"] == "Slider", "Strike%_vs_Count_Avg_pp"].iloc[0])
+    assert ff_pp == pytest.approx(5.0, abs=1e-6)
+    assert sl_pp == pytest.approx(-15.0, abs=1e-6)
+
+    # build_pitch_story_table with include_baseline_row=True for Pitch Story & 100% Pitch Breakdown
+    for view in ("Pitch Story", "100% Pitch Breakdown"):
+        df_v, st_v, meta = build_pitch_story_table(
+            bp, view, count_str="1-2", include_baseline_row=True
+        )
+        assert df_v.iloc[0]["Pitch Type"] == "⚾ All Pitches (Baseline)"
+        assert df_v.iloc[0]["Strike%"] == "65.0%"
+        assert df_v.iloc[0]["Strike% vs. Count Avg"] == "Baseline"
+        assert meta["baseline_strike_pct"] == pytest.approx(0.65, abs=1e-6)
+        ff_r = df_v[df_v["Pitch Type"] == "4-Seam Fastball"].iloc[0]
+        sl_r = df_v[df_v["Pitch Type"] == "Slider"].iloc[0]
+        assert ff_r["Strike% vs. Count Avg"] == "+5.0 pp"
+        assert sl_r["Strike% vs. Count Avg"] == "-15.0 pp"
+
+        # Low-sample Changeup (< 15 pitches) must NOT receive Strike% vs. Count Avg highlight CSS
+        ch_idx = df_v.index[df_v["Pitch Type"].str.startswith("Changeup")][0]
+        delta_c_idx = df_v.columns.get_loc("Strike% vs. Count Avg")
+        st_v._compute()
+        css_pairs = st_v.ctx.get((ch_idx, delta_c_idx), [])
+        assert not any("background-color" in str(p) for p in css_pairs)
+
+    # build_count_pitch_tiles attaches per-count baseline & optional ALL PITCHES baseline row
+    en_2026 = enrich_statcast_df(_make_synthetic_raw_statcast(2026, n_games=4))
+    tables = build_season_tables(en_2026, season=2026, sample_per_season=100)
+    bundle = {"has_data": True, **tables, "team_count_pitch": pd.DataFrame()}
+    cp_tiles, _ = build_count_pitch_tiles(
+        df=en_2026, league_bundle=bundle, bench_bundle=bundle,
+        is_full_league=False, compare_enabled=True, include_baseline_row=True,
+    )
+    assert "Strike%_vs_Count_Avg_pp" in cp_tiles.columns
+    assert "ALL PITCHES" in set(cp_tiles["RowGroup"])
+
+
+def test_team_scope_mlb_avg_benchmark_and_command_center_overall_strike_strip():
+    """Verify Team-scope benchmark alignment across filters and explicit Overall Strike% vs. MLB Avg strip HTML."""
+    from views.command_board import (
+        build_command_kpi_strip_html,
+        build_count_totals_tiles,
+        build_teams_tiles,
+        compute_command_benchmark_summary,
+        compute_command_entity_summary,
+        render_command_board_html,
+    )
+
+    en_2026 = enrich_statcast_df(_make_synthetic_raw_statcast(2026, n_games=6))
+    tables = build_season_tables(en_2026, season=2026, sample_per_season=100)
+    league_bundle = {"has_data": True, **tables, "team_count_pitch": pd.DataFrame()}
+
+    # Filter parity: Role=Starters (SP), Hand=RHP (R) matches raw pitch slice exactly
+    mlb_sp_r = compute_command_benchmark_summary(
+        league_bundle, staff_role_filter="Starters (SP)", staff_hand_filter="RHP (R)"
+    )
+    raw_sp_r = filter_df_by_role_and_hand(en_2026, "Starters (SP)", "RHP (R)")
+    expected_sp_r = summarize_pitch_group(raw_sp_r)
+    assert mlb_sp_r["Pitches"] == expected_sp_r["Pitches"]
+    assert mlb_sp_r["Strike%"] == pytest.approx(expected_sp_r["Strike%"], abs=1e-6)
+    assert mlb_sp_r["BA"] == pytest.approx(expected_sp_r["BA"], abs=1e-6)
+
+    # Explicit Overall Strike% vs. MLB Avg strip HTML (flush-left, no 4-space indentation)
+    team_stats = {
+        **expected_sp_r,
+        "Pitches": 500, "Strike%": 0.648, "CS%": 0.168, "Swing%": 0.480, "Ball%": 0.352,
+        "BA": 0.231, "xwOBA": 0.302, "CSW%": 0.295, "Whiff/Swing%": 0.260, "xRV/100": 0.85,
+    }
+    mlb_ref = {
+        "Pitches": 10000, "Strike%": 0.636, "CS%": 0.160, "Swing%": 0.476, "Ball%": 0.364,
+        "BA": 0.243, "xwOBA": 0.312, "CSW%": 0.280, "Whiff/Swing%": 0.245, "xRV/100": 0.00,
+    }
+    strip_html = build_command_kpi_strip_html(
+        entity_title="SEA Pitching Staff",
+        entity_stats=team_stats,
+        mlb_stats=mlb_ref,
+        bench_stats=mlb_ref,
+        bench_label="MLB Avg",
+        compare_enabled=True,
+        is_self_cmp=False,
+    )
+    assert "Overall Strike%" in strip_html
+    assert "64.8%" in strip_html
+    assert "+1.2 pp vs. MLB Avg 63.6%" in strip_html
+    assert not any(line.startswith("    ") for line in strip_html.splitlines())
+
+    # 30 Teams tiles + count totals carry _bench_Strike% and render Str XX.X% on tiles
+    tm_tiles, _ = build_teams_tiles(
+        df=en_2026, league_bundle=league_bundle, bench_bundle=league_bundle,
+        compare_enabled=True,
+    )
+    assert "_bench_Strike%" in tm_tiles.columns
+    tm_html = render_command_board_html(
+        tm_tiles, "30 Teams", "Rows = MLB Division", "BA", "Count Order", True, "MLB Avg"
+    )
+    assert "Str " in tm_html and "Overall Strike%" in tm_html
+    assert not any(line.startswith("    ") for line in tm_html.splitlines())
+
+    ent_s = compute_command_entity_summary(en_2026, league_bundle, is_full_league=False)
+    assert ent_s["Pitches"] == len(en_2026)
+
+    ct_tiles, _ = build_count_totals_tiles(
+        df=en_2026, league_bundle=league_bundle, bench_bundle=league_bundle,
+        is_full_league=False, count_pill="All", compare_enabled=True,
+    )
+    assert len(ct_tiles) == 12
+    assert "_bench_Strike%" in ct_tiles.columns
+
+
+def test_command_center_ba_default_metric_switching_and_multi_pitcher_comparison():
+    """Verify BA default grading, all 8 Color/Grade By metrics, 12-count default view, and 2-4 pitcher side-by-side comparison."""
+    from src.constants import ALL_COUNTS
+    from views.command_board import (
+        COMMAND_HERO_METRICS,
+        COUNT_BREAKDOWN_OPTIONS,
+        build_count_totals_tiles,
+        build_multi_pitcher_count_tiles,
+        compute_finviz_tile_color,
+        render_command_board_html,
+        render_multi_pitcher_comparison_html,
+    )
+
+    # Defaults: BA first, All Pitches (Count Totals) first
+    assert COMMAND_HERO_METRICS[0] == "BA"
+    assert COUNT_BREAKDOWN_OPTIONS[0] == "All Pitches (Count Totals)"
+    assert COUNT_BREAKDOWN_OPTIONS[1] == "By Pitch Type"
+
+    # BA default grading: vs. benchmark AND Off fallback threshold
+    ba_good = compute_finviz_tile_color(0.195, "BA", bench_val=0.250, use_bench_diff=True, pitches=40, bip=15)
+    ba_bad = compute_finviz_tile_color(0.310, "BA", bench_val=0.250, use_bench_diff=True, pitches=40, bip=15)
+    assert ba_good["norm_score"] > 0 and ba_bad["norm_score"] < 0
+    ba_off_good = compute_finviz_tile_color(0.190, "BA", bench_val=None, use_bench_diff=False, pitches=40, bip=15)
+    ba_off_bad = compute_finviz_tile_color(0.310, "BA", bench_val=None, use_bench_diff=False, pitches=40, bip=15)
+    assert ba_off_good["norm_score"] > 0 and ba_off_bad["norm_score"] < 0
+
+    # All 8 Color / Grade By metrics switch cleanly and honor polarity + small-sample slate damping
+    metric_pairs = {
+        "BA": (0.180, 0.310),
+        "xRV/100": (2.2, -2.2),
+        "xwOBA": (0.260, 0.370),
+        "xwOBAcon": (0.290, 0.440),
+        "Strike%": (0.71, 0.56),
+        "CSW%": (0.35, 0.21),
+        "Whiff%": (0.36, 0.14),
+        "In-Play%": (0.10, 0.25),
+    }
+    assert set(COMMAND_HERO_METRICS) == set(metric_pairs.keys())
+    for m, (good_v, bad_v) in metric_pairs.items():
+        g = compute_finviz_tile_color(good_v, m, pitches=50, bip=20)
+        r = compute_finviz_tile_color(bad_v, m, pitches=50, bip=20)
+        assert g["norm_score"] > 0 and r["norm_score"] < 0, f"{m}: {g} vs {r}"
+    # Low-BIP guard on BA, xwOBA, xwOBAcon
+    for bm in ("BA", "xwOBA", "xwOBAcon"):
+        damped = compute_finviz_tile_color(0.500, bm, pitches=40, bip=2)
+        assert damped["bg_hex"] == "#2d3342" and damped["is_low_sample"] is True
+
+    # 12-count All Pitches default view renders exact 0-0..3-2 counts & flush-left HTML
+    en_2026 = enrich_statcast_df(_make_synthetic_raw_statcast(2026, n_games=6))
+    tables = build_season_tables(en_2026, season=2026, sample_per_season=100)
+    bundle = {"has_data": True, **tables, "team_count_pitch": pd.DataFrame()}
+    ct_df, _ = build_count_totals_tiles(
+        df=en_2026, league_bundle=bundle, bench_bundle=bundle,
+        is_full_league=False, count_pill="All", compare_enabled=True,
+    )
+    assert list(ct_df["CountBucket"]) == ALL_COUNTS
+    assert "1 BALL" in set(ct_df["RowGroup"])
+    ct_html = render_command_board_html(
+        ct_df, "Count × Pitch", "Rows = Pitch Type", "BA", "Count Order", True, "MLB Avg",
+        count_breakdown="All Pitches (Count Totals)",
+    )
+    assert "cb-grid-3" in ct_html
+    assert not any(line.startswith("    ") for line in ct_html.splitlines())
+
+    # Multi-pitcher side-by-side comparison (3 arms incl. 1 sparse arm) -> all 12 counts aligned
+    p1 = en_2026[en_2026["pitcher"] == 1001]
+    p2 = en_2026[en_2026["pitcher"] == 1002]
+    p3 = p2[p2["count_str"] == "0-0"].head(5)  # sparse arm missing 11 counts
+    entries = [
+        {"label": "Logan Gilbert", "short_name": "L. GILBERT", "meta": "SEA • SP, RHP", "df": p1},
+        {"label": "Andres Munoz", "short_name": "A. MUNOZ", "meta": "SEA • RP, RHP", "df": p2},
+        {"label": "Sparse Arm", "short_name": "S. ARM", "meta": "SEA • RP, LHP", "df": p3},
+    ]
+    panels, cmp_tbl = build_multi_pitcher_count_tiles(
+        pitcher_entries=entries, bench_bundle=bundle, count_pill="All", compare_enabled=True,
+    )
+    assert len(panels) == 3
+    for panel in panels:
+        assert list(panel["counts_df"]["CountBucket"]) == ALL_COUNTS
+    assert list(cmp_tbl["Count"]) == ALL_COUNTS + ["ALL COUNTS"]
+
+    cmp_html = render_multi_pitcher_comparison_html(panels, "BA", use_bench_diff=True, bench_label="MLB Avg")
+    assert "cb-cmp-grid-3" in cmp_html
+    assert "L. GILBERT" in cmp_html and "A. MUNOZ" in cmp_html and "S. ARM" in cmp_html
+    assert not any(line.startswith("    ") for line in cmp_html.splitlines())
+
+    # Switch to xwOBA in comparison HTML cleanly
+    cmp_xwo = render_multi_pitcher_comparison_html(panels, "xwOBA", use_bench_diff=False, bench_label="MLB Avg")
+    assert "xwOBA:" in cmp_xwo
+    assert not any(line.startswith("    ") for line in cmp_xwo.splitlines())
+
 
 

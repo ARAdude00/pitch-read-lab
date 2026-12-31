@@ -272,22 +272,28 @@ def render_sequencing_tab(
         else:
             show_mlb_cmp = False
 
-    # Two clean 3-card summary rows so zero delta text ellipsizes at 1280px
-    m1, m2, m3 = st.columns(3)
+    # Two clean summary rows (4 + 3) so zero delta text ellipsizes at 1280px
+    m1, m2, m3, m4 = st.columns(4)
     p_delta = f"{int(sub['pitcher'].nunique())} pitchers" if (not is_full_league and scope_mode == "Team Pitching Staff") else None
     m1.metric("Matching Pitches", f"{n:,}", delta=p_delta, delta_color="off", help=col_tip("Matching Pitches"))
     m2.metric("Most Likely Next Pitch", f"{mix.index[0]} ({mix.iloc[0]:.1f}%)", help=col_tip("Most Likely Next Pitch"))
 
     if show_mlb_cmp:
+        st_d, st_c = fmt_delta_vs_mlb(
+            overall_m.get("Strike%"), mlb_overall.get("Strike%"), kind="pct", higher_is_better=True, bench_label=bench_label
+        )
+        m3.metric("Overall Strike%", fmt_pct(overall_m.get("Strike%")), delta=st_d, delta_color=st_c, help=col_tip("Overall Strike%"))
         xrv_d, xrv_c = fmt_delta_vs_mlb(
             overall_m.get("xRV/100"), mlb_overall.get("xRV/100"), kind="num", decimals=2, higher_is_better=True, bench_label=bench_label
         )
-        m3.metric("Expected Runs Saved (xRV/100)", fmt_signed(overall_m.get("xRV/100"), decimals=2), delta=xrv_d, delta_color=xrv_c, help=col_tip("xRV/100"))
+        m4.metric("Expected Runs Saved (xRV/100)", fmt_signed(overall_m.get("xRV/100"), decimals=2), delta=xrv_d, delta_color=xrv_c, help=col_tip("xRV/100"))
     else:
+        st_sub = f"CS {fmt_pct(overall_m.get('CS%'))} + Sw {fmt_pct(overall_m.get('Swing%'))}"
+        m3.metric("Overall Strike%", fmt_pct(overall_m.get("Strike%")), delta=st_sub, delta_color="off", help=col_tip("Overall Strike%"))
         rv_sub = f"Actual RV/100: {fmt_signed(overall_m.get('RV/100'), decimals=2)}" if pd.notna(overall_m.get("RV/100")) else None
-        m3.metric("Expected Runs Saved (xRV/100)", fmt_signed(overall_m.get("xRV/100"), decimals=2), delta=rv_sub, delta_color="off", help=col_tip("xRV/100"))
+        m4.metric("Expected Runs Saved (xRV/100)", fmt_signed(overall_m.get("xRV/100"), decimals=2), delta=rv_sub, delta_color="off", help=col_tip("xRV/100"))
 
-    m4, m5, m6 = st.columns(3)
+    m5, m6, m7 = st.columns(3)
     if show_mlb_cmp:
         wh_d, wh_c = fmt_delta_vs_mlb(
             overall_m["Whiff%"], mlb_overall.get("Whiff%"), kind="pct", higher_is_better=True, bench_label=bench_label
@@ -298,18 +304,18 @@ def render_sequencing_tab(
         ba_d, ba_c = fmt_delta_vs_mlb(
             overall_m["BA"], mlb_overall.get("BA"), kind="avg", higher_is_better=False, bench_label=bench_label
         )
-        m4.metric("Whiff / Swing Rate", fmt_pct(overall_m["Whiff%"]), delta=wh_d, delta_color=wh_c, help=col_tip("Whiff / Swing Rate"))
-        m5.metric("In-Play Rate (In-Play%)", fmt_pct(overall_m.get("In-Play%")), delta=ip_d, delta_color="off", help=col_tip("In-Play%"))
-        m6.metric("Batting Average (BA)", fmt_avg(overall_m["BA"]), delta=ba_d, delta_color=ba_c, help=col_tip("BA"))
+        m5.metric("Whiff / Swing Rate", fmt_pct(overall_m["Whiff%"]), delta=wh_d, delta_color=wh_c, help=col_tip("Whiff / Swing Rate"))
+        m6.metric("In-Play Rate (In-Play%)", fmt_pct(overall_m.get("In-Play%")), delta=ip_d, delta_color="off", help=col_tip("In-Play%"))
+        m7.metric("Batting Average (BA)", fmt_avg(overall_m["BA"]), delta=ba_d, delta_color=ba_c, help=col_tip("BA"))
     else:
-        m4.metric(
+        m5.metric(
             "Whiff / Swing Rate",
             fmt_pct(overall_m["Whiff%"]),
             delta=f"{overall_m['Whiffs']:,} whiffs / {overall_m['Swings']:,} swings",
             delta_color="off",
             help=col_tip("Whiff / Swing Rate"),
         )
-        m5.metric(
+        m6.metric(
             "In-Play Rate (In-Play%)",
             fmt_pct(overall_m.get("In-Play%")),
             delta=f"{overall_m['BIP']:,} BIP / {n:,} pitches",
@@ -321,7 +327,7 @@ def render_sequencing_tab(
             if overall_m["AB"] > 0
             else f"{overall_m['PA']} PA ended"
         )
-        m6.metric("Batting Average (BA)", fmt_avg(overall_m["BA"]), delta=ba_delta, delta_color="off", help=col_tip("BA"))
+        m7.metric("Batting Average (BA)", fmt_avg(overall_m["BA"]), delta=ba_delta, delta_color="off", help=col_tip("BA"))
 
     # Ball-in-Play Exit Data (two clean 3-card rows so zero labels ellipsize at 1280px)
     st.markdown("**Ball-in-Play (BIP) Exit Data**")
@@ -474,11 +480,16 @@ def render_sequencing_tab(
     if show_mlb_cmp and not mlb_by_pitch.empty:
         show_tbl_diff = diff_c.toggle(f"Show Diff vs. {bench_label}", value=True, key="t1_show_diff")
 
+    active_cnt_str = f"{balls}-{strikes}" if (balls != "Any" and strikes != "Any") else None
     seq_tbl_df, seq_styled_df, tbl_meta = build_pitch_story_table(
         by_pitch_df=by_pitch_df,
         view_name=active_view,
         bench_by_pitch_df=mlb_by_pitch if show_tbl_diff else None,
         show_diff=show_tbl_diff,
+        count_str=active_cnt_str,
+        overall_baseline=overall_m,
+        bench_overall=mlb_overall if show_tbl_diff else None,
+        include_baseline_row=True,
     )
     cue_c, key_c = st.columns([3.15, 0.85])
     cue_c.caption(STAT_TOOLTIP_CUE)
@@ -493,6 +504,8 @@ def render_sequencing_tab(
     )
 
     notes = []
+    if active_view in ("Pitch Story", "100% Pitch Breakdown"):
+        notes.append("Pinned **⚾ All Pitches (Baseline)** row sets the situation norm; `Strike% vs. Count Avg` shows pp above/below it.")
     if active_view == "100% Pitch Breakdown":
         notes.append("Every pitch thrown is accounted for: `Ball% + Called Strike% + Whiff% (All) + Foul% + In-Play% = 100%`.")
     if show_tbl_diff:

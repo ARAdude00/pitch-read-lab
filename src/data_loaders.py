@@ -371,7 +371,7 @@ def enrich_statcast_df(df: pd.DataFrame, keep_sort_ids: bool = False) -> pd.Data
     return df
 
 
-@st.cache_data(show_spinner="Downloading Statcast pitch data...", ttl=86400, max_entries=1)
+@st.cache_data(show_spinner="Downloading Statcast pitch data...", ttl=86400, max_entries=5)
 def load_pitcher_data(
     last_name: str,
     first_name: str,
@@ -974,3 +974,89 @@ def load_statcast_batter_profiles(years_tuple: tuple[int, ...]):
         "league_stats": league_stats,
         "years": years_tuple,
     }
+
+
+def build_mlb_pitcher_catalog(league_bundle: dict | None) -> list[dict]:
+    """Build a compact sorted catalog of MLB pitchers from league Parquet + preset pitchers."""
+    from src.constants import PRESET_PITCHERS
+
+    catalog: list[dict] = []
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
+
+    pit_tbl = (league_bundle or {}).get("pitcher_leaderboard", pd.DataFrame())
+    if pit_tbl is not None and not pit_tbl.empty and "pitcher" in pit_tbl.columns:
+        work = pit_tbl.copy()
+        work["pitcher"] = pd.to_numeric(work["pitcher"], errors="coerce")
+        work = work.dropna(subset=["pitcher"]).copy()
+        work["pitcher"] = work["pitcher"].astype(int)
+
+        totals = work.groupby("pitcher", observed=True)["pitches"].sum().sort_values(ascending=False)
+        name_map = work.groupby("pitcher", observed=True)["pitcher_name"].last().to_dict() if "pitcher_name" in work.columns else {}
+        t_grp = work.groupby(["pitcher", "pitching_team"], as_index=False, observed=True)["pitches"].sum() if "pitching_team" in work.columns else pd.DataFrame()
+        team_map = (
+            t_grp.sort_values("pitches", ascending=False).drop_duplicates("pitcher").set_index("pitcher")["pitching_team"].to_dict()
+            if not t_grp.empty
+            else {}
+        )
+        r_grp = work.groupby(["pitcher", "staff_role"], as_index=False, observed=True)["pitches"].sum() if "staff_role" in work.columns else pd.DataFrame()
+        role_map = (
+            r_grp.sort_values("pitches", ascending=False).drop_duplicates("pitcher").set_index("pitcher")["staff_role"].to_dict()
+            if not r_grp.empty
+            else {}
+        )
+        h_grp = work.groupby(["pitcher", "p_throws"], as_index=False, observed=True)["pitches"].sum() if "p_throws" in work.columns else pd.DataFrame()
+        hand_map = (
+            h_grp.sort_values("pitches", ascending=False).drop_duplicates("pitcher").set_index("pitcher")["p_throws"].to_dict()
+            if not h_grp.empty
+            else {}
+        )
+
+        for pid, p_n in totals.items():
+            pid_int = int(pid)
+            p_name = format_player_name(str(name_map.get(pid_int, f"Pitcher {pid_int}")))
+            parts = p_name.split()
+            first_n = parts[0] if parts else ""
+            last_n = " ".join(parts[1:]) if len(parts) > 1 else p_name
+            team = str(team_map.get(pid_int, "MLB"))
+            role = str(role_map.get(pid_int, "RP"))
+            throws = str(hand_map.get(pid_int, "R"))
+            catalog.append({
+                "mlbam_id": pid_int,
+                "name": p_name,
+                "first_name": first_n,
+                "last_name": last_n,
+                "team": team,
+                "role": role,
+                "throws": throws,
+                "pitches": int(p_n),
+                "option_label": f"{p_name} ({team} • {role}, {throws}HP • {int(p_n):,}p)",
+            })
+            seen_ids.add(pid_int)
+            seen_names.add(p_name.lower())
+
+    for label, spec in PRESET_PITCHERS.items():
+        if spec is None:
+            continue
+        last_n, first_n, known_id = spec
+        if known_id is not None and int(known_id) in seen_ids:
+            continue
+        if label.lower() in seen_names:
+            continue
+        catalog.append({
+            "mlbam_id": int(known_id) if known_id is not None else None,
+            "name": label,
+            "first_name": first_n.title(),
+            "last_name": last_n.title(),
+            "team": "MLB",
+            "role": "SP",
+            "throws": "R",
+            "pitches": 0,
+            "option_label": f"{label} (Preset MLB)",
+        })
+        if known_id is not None:
+            seen_ids.add(int(known_id))
+        seen_names.add(label.lower())
+
+    return catalog
+

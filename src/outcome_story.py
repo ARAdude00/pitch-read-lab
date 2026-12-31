@@ -9,6 +9,7 @@ import streamlit as st
 
 from src.constants import fmt_avg, fmt_num, fmt_pct, fmt_signed
 from src.glossary import build_column_config, col_tip
+from src.metrics import compute_count_strike_baseline_and_deltas
 
 TAB1_VIEWS = [
     "Pitch Story",
@@ -400,25 +401,58 @@ def _style_value_cell(val, bench_val, kind: str, higher_is_better: bool) -> str:
     return ""
 
 
+def _fmt_count_avg_pp(delta_pp, is_baseline: bool = False) -> str:
+    if is_baseline:
+        return "Baseline"
+    if delta_pp is None or pd.isna(delta_pp):
+        return "---"
+    val = float(delta_pp)
+    if abs(val) < 0.05:
+        return "0.0 pp"
+    return f"{val:+.1f} pp"
+
+
+def _style_count_avg_pp_cell(delta_pp) -> str:
+    if delta_pp is None or pd.isna(delta_pp):
+        return ""
+    val = float(delta_pp)
+    if val >= 8.0:
+        return "background-color: rgba(47, 133, 90, 0.24); font-weight: 600;"
+    if val >= 4.0:
+        return "background-color: rgba(47, 133, 90, 0.12);"
+    if val <= -8.0:
+        return "background-color: rgba(229, 62, 62, 0.24); font-weight: 600;"
+    if val <= -4.0:
+        return "background-color: rgba(229, 62, 62, 0.12);"
+    return ""
+
+
 def build_pitch_story_table(
     by_pitch_df: pd.DataFrame,
     view_name: str,
     bench_by_pitch_df: pd.DataFrame | None = None,
     show_diff: bool = False,
     count_str: str | None = None,
+    overall_baseline: dict | None = None,
+    bench_overall: dict | None = None,
+    include_baseline_row: bool = False,
 ) -> tuple[pd.DataFrame, object, dict]:
-    """Build one of the focused pitch breakdown views with inline benchmark diffs and small-sample guardrails."""
+    """Build one of the focused pitch breakdown views with inline benchmark diffs, Strike% baseline, and small-sample guardrails."""
     empty_meta = {
         "has_low_sample": False,
         "omitted_k_note": False,
         "low_sample_pitches": LOW_SAMPLE_PITCHES,
         "low_sample_bip": LOW_SAMPLE_BIP,
+        "baseline_strike_pct": np.nan,
     }
     if by_pitch_df is None or by_pitch_df.empty:
         empty_df = pd.DataFrame()
         return empty_df, empty_df.style, empty_meta
 
-    work = by_pitch_df.sort_values("Pitches", ascending=False).reset_index(drop=True)
+    sorted_df = by_pitch_df.sort_values("Pitches", ascending=False).reset_index(drop=True)
+    baseline_dict, work = compute_count_strike_baseline_and_deltas(sorted_df, overall_baseline)
+    show_baseline_row = bool(include_baseline_row or (overall_baseline is not None))
+
     bench_map: dict[str, dict] = {}
     if show_diff and bench_by_pitch_df is not None and not bench_by_pitch_df.empty:
         bench_map = bench_by_pitch_df.set_index("Pitch Type").to_dict(orient="index")
@@ -428,43 +462,52 @@ def build_pitch_story_table(
 
     display_rows: list[dict] = []
     style_rows: list[dict[str, str]] = []
+    baseline_row_indices: set[int] = set()
     has_low_sample = False
 
     def _ref(m_ref: dict | None, key: str):
         return m_ref.get(key) if m_ref else None
 
-    for _, r in work.iterrows():
-        p_name = str(r["Pitch Type"])
+    entries: list[tuple[bool, dict | pd.Series]] = []
+    if show_baseline_row:
+        entries.append((True, baseline_dict))
+    for _, row_s in work.iterrows():
+        entries.append((False, row_s))
+
+    for is_baseline, r in entries:
+        p_name = str(r.get("Pitch Type", ""))
         pitches_n = _to_int(r.get("Pitches"))
         bip_n = _to_int(r.get("BIP"))
-        m_ref = bench_map.get(p_name)
+        m_ref = bench_overall if is_baseline else bench_map.get(p_name)
 
-        low_pitch = pitches_n < LOW_SAMPLE_PITCHES
-        low_bip = bip_n < LOW_SAMPLE_BIP
-        mark_row = low_pitch or (view_name == "Contact Quality (When Hit)" and low_bip)
-        if low_pitch or (view_name in ("Pitch Story", "Contact Quality (When Hit)", "PA-Ending Totals") and low_bip):
+        low_pitch = (not is_baseline) and (pitches_n < LOW_SAMPLE_PITCHES)
+        low_bip = (not is_baseline) and (bip_n < LOW_SAMPLE_BIP)
+        mark_row = (not is_baseline) and (low_pitch or (view_name == "Contact Quality (When Hit)" and low_bip))
+        if (not is_baseline) and (low_pitch or (view_name in ("Pitch Story", "Contact Quality (When Hit)", "PA-Ending Totals") and low_bip)):
             has_low_sample = True
 
-        p_label = f"{p_name} *" if mark_row else p_name
+        p_label = p_name if is_baseline else (f"{p_name} *" if mark_row else p_name)
         use_diff = show_diff and (m_ref is not None)
 
-        usage_val = r.get("Usage%")
-        bench_usage = _ref(m_ref, "Usage%")
+        usage_val = 100.0 if is_baseline else r.get("Usage%")
+        bench_usage = None if is_baseline else _ref(m_ref, "Usage%")
 
         ba_val = r.get("BA")
         bench_ba = _ref(m_ref, "BA")
         ba_cell = _fmt_avg_cell(ba_val, bench_ba, show_diff=use_diff)
-        if (not low_pitch) and low_bip and ba_cell != "---" and view_name in ("Pitch Story", "PA-Ending Totals"):
+        if (not is_baseline) and (not low_pitch) and low_bip and ba_cell != "---" and view_name in ("Pitch Story", "PA-Ending Totals"):
             ba_cell = f"{ba_cell}*"
 
+        delta_pp = 0.0 if is_baseline else r.get("Strike%_vs_Count_Avg_pp")
         styles: dict[str, str] = {}
 
         if view_name == "Pitch Story":
             row_out = {
                 "Pitch Type": p_label,
                 "Pitches": pitches_n,
-                "Thrown %": _fmt_pct_cell(usage_val, bench_usage, show_diff=use_diff, already_pct100=True),
+                "Thrown %": _fmt_pct_cell(usage_val, bench_usage, show_diff=(use_diff and not is_baseline), already_pct100=True),
                 "Strike%": _fmt_pct_cell(r.get("Strike%"), _ref(m_ref, "Strike%"), show_diff=use_diff),
+                "Strike% vs. Count Avg": _fmt_count_avg_pp(delta_pp, is_baseline=is_baseline),
                 "Swing%": _fmt_pct_cell(r.get("Swing%"), _ref(m_ref, "Swing%"), show_diff=use_diff),
                 "Whiff/Swing%": _fmt_pct_cell(r.get("Whiff/Swing%", r.get("Whiff%")), _ref(m_ref, "Whiff/Swing%") if _ref(m_ref, "Whiff/Swing%") is not None else _ref(m_ref, "Whiff%"), show_diff=use_diff),
                 "In-Play%": _fmt_pct_cell(r.get("In-Play%"), _ref(m_ref, "In-Play%"), show_diff=use_diff),
@@ -472,9 +515,10 @@ def build_pitch_story_table(
                 "Runs Saved / 100": _fmt_rv_cell(r.get("RV/100"), _ref(m_ref, "RV/100"), show_diff=use_diff),
                 "xRV / 100": _fmt_rv_cell(r.get("xRV/100"), _ref(m_ref, "xRV/100"), show_diff=use_diff),
             }
-            if not low_pitch:
+            if (not is_baseline) and (not low_pitch):
                 wh_v = r.get("Whiff/Swing%", r.get("Whiff%"))
                 wh_b = _ref(m_ref, "Whiff/Swing%") if _ref(m_ref, "Whiff/Swing%") is not None else _ref(m_ref, "Whiff%")
+                styles["Strike% vs. Count Avg"] = _style_count_avg_pp_cell(delta_pp)
                 styles["Whiff/Swing%"] = _style_value_cell(wh_v, wh_b if use_diff else None, "pct", True)
                 styles["Runs Saved / 100"] = _style_value_cell(r.get("RV/100"), _ref(m_ref, "RV/100") if use_diff else None, "rv", True)
                 styles["xRV / 100"] = _style_value_cell(r.get("xRV/100"), _ref(m_ref, "xRV/100") if use_diff else None, "rv", True)
@@ -491,13 +535,16 @@ def build_pitch_story_table(
                 "Pitch Type": p_label,
                 "Pitches": pitches_n,
                 "Ball%": _fmt_pct_cell(r.get("Ball%"), _ref(m_ref, "Ball%"), show_diff=use_diff),
+                "Strike%": _fmt_pct_cell(r.get("Strike%"), _ref(m_ref, "Strike%"), show_diff=use_diff),
+                "Strike% vs. Count Avg": _fmt_count_avg_pp(delta_pp, is_baseline=is_baseline),
                 "Called Strike%": _fmt_pct_cell(cs_val, b_cs, show_diff=use_diff),
                 "Whiff% (All)": _fmt_pct_cell(wh_all, _ref(m_ref, "Whiff% (All)"), show_diff=use_diff),
                 "Foul%": _fmt_pct_cell(r.get("Foul%"), _ref(m_ref, "Foul%"), show_diff=use_diff),
                 "In-Play%": _fmt_pct_cell(r.get("In-Play%"), _ref(m_ref, "In-Play%"), show_diff=use_diff),
                 "CSW%": _fmt_pct_cell(r.get("CSW%"), _ref(m_ref, "CSW%"), show_diff=use_diff),
             }
-            if not low_pitch:
+            if (not is_baseline) and (not low_pitch):
+                styles["Strike% vs. Count Avg"] = _style_count_avg_pp_cell(delta_pp)
                 styles["CSW%"] = _style_value_cell(r.get("CSW%"), _ref(m_ref, "CSW%") if use_diff else None, "pct", True)
 
         elif view_name == "Contact Quality (When Hit)":
@@ -516,7 +563,7 @@ def build_pitch_story_table(
                 "BIP xBA": _fmt_avg_cell(r.get("BIP_xBA", r.get("xBA")), _ref(m_ref, "BIP_xBA"), show_diff=use_diff),
                 "GB%": _fmt_pct_cell(r.get("GB%"), _ref(m_ref, "GB%"), show_diff=use_diff),
             }
-            if (not low_pitch) and (not low_bip):
+            if (not is_baseline) and (not low_pitch) and (not low_bip):
                 styles["BA"] = _style_value_cell(ba_val, bench_ba if use_diff else None, "avg", False)
                 styles["Avg EV"] = _style_value_cell(r.get("Avg_EV"), _ref(m_ref, "Avg_EV") if use_diff else None, "ev", False)
                 styles["Hard-Hit%"] = _style_value_cell(r.get("HardHit%"), _ref(m_ref, "HardHit%") if use_diff else None, "pct", False)
@@ -537,9 +584,11 @@ def build_pitch_story_table(
             row_out["HR"] = _to_int(r.get("HR"))
             row_out["BA"] = ba_cell
             row_out["xwOBA"] = _fmt_avg_cell(r.get("xwOBA"), _ref(m_ref, "xwOBA"), show_diff=use_diff)
-            if (not low_pitch) and (not low_bip):
+            if (not is_baseline) and (not low_pitch) and (not low_bip):
                 styles["BA"] = _style_value_cell(ba_val, bench_ba if use_diff else None, "avg", False)
 
+        if is_baseline:
+            baseline_row_indices.add(len(display_rows))
         display_rows.append(row_out)
         style_rows.append(styles)
 
@@ -548,6 +597,9 @@ def build_pitch_story_table(
     def _apply_row_styles(data: pd.DataFrame) -> pd.DataFrame:
         css = pd.DataFrame("", index=data.index, columns=data.columns)
         for i, row_css in enumerate(style_rows):
+            if i in baseline_row_indices:
+                css.iloc[i, :] = "background-color: rgba(76, 120, 168, 0.18); font-weight: 700;"
+                continue
             for col, style_str in row_css.items():
                 if col in css.columns and style_str:
                     css.at[data.index[i], col] = style_str
@@ -559,13 +611,14 @@ def build_pitch_story_table(
         "omitted_k_note": omitted_k_note,
         "low_sample_pitches": LOW_SAMPLE_PITCHES,
         "low_sample_bip": LOW_SAMPLE_BIP,
+        "baseline_strike_pct": baseline_dict.get("Strike%"),
     }
     return display_df, styled_df, meta
 
 
 _COL_WIDTHS_DIFF_OFF: dict[str, int] = {
-    "Pitch Type": 124,
-    "Pitches": 60,
+    "Pitch Type": 134,
+    "Pitches": 58,
     "BIP": 48,
     "H / AB": 58,
     "Ended PAs": 76,
@@ -574,30 +627,31 @@ _COL_WIDTHS_DIFF_OFF: dict[str, int] = {
     "Hits": 50,
     "BB+HBP": 66,
     "HR": 46,
-    "Thrown %": 76,
-    "Strike%": 72,
-    "Swing%": 72,
-    "Whiff/Swing%": 92,
-    "In-Play%": 74,
-    "Ball%": 68,
-    "Called Strike%": 98,
-    "Whiff% (All)": 88,
-    "Foul%": 68,
-    "CSW%": 68,
+    "Thrown %": 72,
+    "Strike%": 68,
+    "Strike% vs. Count Avg": 88,
+    "Swing%": 68,
+    "Whiff/Swing%": 86,
+    "In-Play%": 70,
+    "Ball%": 66,
+    "Called Strike%": 92,
+    "Whiff% (All)": 84,
+    "Foul%": 64,
+    "CSW%": 66,
     "Hard-Hit%": 80,
     "Barrel%": 72,
     "GB%": 64,
-    "BA": 64,
+    "BA": 62,
     "BIP xBA": 68,
     "xwOBA": 68,
     "Avg EV": 82,
-    "Runs Saved / 100": 114,
-    "xRV / 100": 82,
+    "Runs Saved / 100": 106,
+    "xRV / 100": 78,
 }
 
 _COL_WIDTHS_DIFF_ON: dict[str, int] = {
-    "Pitch Type": 112,
-    "Pitches": 55,
+    "Pitch Type": 120,
+    "Pitches": 52,
     "BIP": 44,
     "H / AB": 52,
     "Ended PAs": 74,
@@ -606,25 +660,26 @@ _COL_WIDTHS_DIFF_ON: dict[str, int] = {
     "Hits": 48,
     "BB+HBP": 64,
     "HR": 44,
-    "Thrown %": 110,
-    "Strike%": 114,
-    "Swing%": 114,
-    "Whiff/Swing%": 115,
-    "In-Play%": 108,
-    "Ball%": 114,
-    "Called Strike%": 115,
-    "Whiff% (All)": 114,
-    "Foul%": 112,
-    "CSW%": 114,
-    "BA": 88,
+    "Thrown %": 102,
+    "Strike%": 104,
+    "Strike% vs. Count Avg": 90,
+    "Swing%": 104,
+    "Whiff/Swing%": 106,
+    "In-Play%": 102,
+    "Ball%": 104,
+    "Called Strike%": 106,
+    "Whiff% (All)": 104,
+    "Foul%": 102,
+    "CSW%": 104,
+    "BA": 84,
     "BIP xBA": 84,
     "xwOBA": 86,
     "Avg EV": 112,
     "Hard-Hit%": 115,
     "Barrel%": 106,
     "GB%": 114,
-    "Runs Saved / 100": 110,
-    "xRV / 100": 103,
+    "Runs Saved / 100": 104,
+    "xRV / 100": 98,
 }
 
 

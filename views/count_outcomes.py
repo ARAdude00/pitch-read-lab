@@ -37,6 +37,7 @@ from src.outcome_story import (
 
 FUNNEL_MATRIX_OPTIONS = [
     "Thrown %",
+    "Strike %",
     "Swing %",
     "Called Strike %",
     "In-Play %",
@@ -48,6 +49,7 @@ FUNNEL_MATRIX_OPTIONS = [
 
 FUNNEL_METRIC_META = {
     "Thrown %": ("usage", "pct100", None),
+    "Strike %": ("Strike%", "pct", True),
     "Swing %": ("Swing%", "pct", None),
     "Called Strike %": ("CS%", "pct", True),
     "In-Play %": ("In-Play%", "pct", None),
@@ -165,6 +167,7 @@ def render_count_outcomes_tab(
         )
         pa_co = all_cnt_co if co_pitch == "All" else all_cnt_co[all_cnt_co["pitch_name"] == co_pitch]
         overall = reaggregate_count_outcomes(pa_co)
+        pitch_overall = overall
         has_pas = overall["PA"] > 0
         count_rows = []
         for cnt in ALL_COUNTS:
@@ -179,14 +182,22 @@ def render_count_outcomes_tab(
         if co_tto != "Any":
             all_cnt_sub = all_cnt_sub[all_cnt_sub["tto"] == co_tto]
 
+        all_pitch_sub = all_cnt_sub if co_pitch == "All" else all_cnt_sub[all_cnt_sub["pitch_name"] == co_pitch]
+        pitch_overall = summarize_pitch_group(all_pitch_sub)
+
         pa_sub = all_cnt_sub[all_cnt_sub["is_pa_end"]]
         if co_pitch != "All":
             pa_sub = pa_sub[pa_sub["pitch_name"] == co_pitch]
         overall = summarize_pa_group(pa_sub)
+        for s_k in ("Strike%", "CS%", "Swing%", "Ball%"):
+            overall[s_k] = pitch_overall.get(s_k, np.nan)
         has_pas = not pa_sub.empty
         count_rows = []
         for cnt in ALL_COUNTS:
             st_c = summarize_pa_group(pa_sub[pa_sub["count_str"] == cnt])
+            st_p = summarize_pitch_group(all_pitch_sub[all_pitch_sub["count_str"] == cnt])
+            for s_k in ("Strike%", "CS%", "Swing%", "Ball%"):
+                st_c[s_k] = st_p.get(s_k, np.nan)
             st_c["Count"] = cnt
             count_rows.append(st_c)
 
@@ -203,6 +214,7 @@ def render_count_outcomes_tab(
     mlb_all_co = pd.DataFrame()
     mlb_pa_co = pd.DataFrame()
     mlb_overall = {}
+    mlb_by_count: dict[str, dict] = {}
     mlb_by_count_ba = {}
     if show_mlb_cmp:
         mlb_all_co = filter_league_df(
@@ -215,34 +227,65 @@ def render_count_outcomes_tab(
         mlb_pa_co = mlb_all_co if co_pitch == "All" else mlb_all_co[mlb_all_co["pitch_name"] == co_pitch]
         if not mlb_pa_co.empty:
             mlb_overall = reaggregate_count_outcomes(mlb_pa_co)
+            mlb_by_count["ALL COUNTS"] = mlb_overall
             for cnt in ALL_COUNTS:
                 c_m = reaggregate_count_outcomes(mlb_pa_co[mlb_pa_co["count_str"] == cnt])
+                mlb_by_count[cnt] = c_m
                 mlb_by_count_ba[cnt] = c_m["BA"]
         else:
             show_mlb_cmp = False
 
     bb_hbp_rate = overall["BB_HBP%"]
-    k1, k2, k3, k4, k5 = st.columns([0.8, 1.05, 1.05, 1.05, 1.05])
+    k1, k2, k3, k4, k5, k6 = st.columns([0.82, 1.15, 1.0, 1.0, 1.02, 1.02])
     k1.metric("Completed PAs", f"{overall['PA']:,}", help=col_tip("Completed PAs"))
     if show_mlb_cmp:
+        st_d, st_c = fmt_delta_vs_mlb(overall.get("Strike%"), mlb_overall.get("Strike%"), kind="pct", higher_is_better=True, bench_label=bench_label)
         ba_d, ba_c = fmt_delta_vs_mlb(overall["BA"], mlb_overall.get("BA"), kind="avg", higher_is_better=False, bench_label=bench_label)
         obp_d, obp_c = fmt_delta_vs_mlb(overall["OBP"], mlb_overall.get("OBP"), kind="avg", higher_is_better=False, bench_label=bench_label)
         k_d, k_c = fmt_delta_vs_mlb(overall["K%"], mlb_overall.get("K%"), kind="pct", higher_is_better=True, bench_label=bench_label)
         bh_d, bh_c = fmt_delta_vs_mlb(bb_hbp_rate, mlb_overall.get("BB_HBP%"), kind="pct", higher_is_better=False, bench_label=bench_label)
-        k2.metric("Overall BA", fmt_avg(overall["BA"]), delta=ba_d, delta_color=ba_c, help=col_tip("Overall BA"))
-        k3.metric("Overall OBP", fmt_avg(overall["OBP"]), delta=obp_d, delta_color=obp_c, help=col_tip("Overall OBP"))
-        k4.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]), delta=k_d, delta_color=k_c, help=col_tip("Strikeout Rate (K%)"))
-        k5.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate), delta=bh_d, delta_color=bh_c, help=col_tip("Walk + HBP Rate"))
+        k2.metric("Overall Strike%", fmt_pct(overall.get("Strike%")), delta=st_d, delta_color=st_c, help=col_tip("Overall Strike%"))
+        k3.metric("Overall BA", fmt_avg(overall["BA"]), delta=ba_d, delta_color=ba_c, help=col_tip("Overall BA"))
+        k4.metric("Overall OBP", fmt_avg(overall["OBP"]), delta=obp_d, delta_color=obp_c, help=col_tip("Overall OBP"))
+        k5.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]), delta=k_d, delta_color=k_c, help=col_tip("Strikeout Rate (K%)"))
+        k6.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate), delta=bh_d, delta_color=bh_c, help=col_tip("Walk + HBP Rate"))
     else:
-        k2.metric("Overall BA", fmt_avg(overall["BA"]), help=col_tip("Overall BA"))
-        k3.metric("Overall OBP", fmt_avg(overall["OBP"]), help=col_tip("Overall OBP"))
-        k4.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]), help=col_tip("Strikeout Rate (K%)"))
-        k5.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate), help=col_tip("Walk + HBP Rate"))
+        st_sub = f"CS {fmt_pct(overall.get('CS%'))} + Sw {fmt_pct(overall.get('Swing%'))}"
+        k2.metric("Overall Strike%", fmt_pct(overall.get("Strike%")), delta=st_sub, delta_color="off", help=col_tip("Overall Strike%"))
+        k3.metric("Overall BA", fmt_avg(overall["BA"]), help=col_tip("Overall BA"))
+        k4.metric("Overall OBP", fmt_avg(overall["OBP"]), help=col_tip("Overall OBP"))
+        k5.metric("Strikeout Rate (K%)", fmt_pct(overall["K%"]), help=col_tip("Strikeout Rate (K%)"))
+        k6.metric("Walk + HBP Rate", fmt_pct(bb_hbp_rate), help=col_tip("Walk + HBP Rate"))
 
     overall_row = overall.copy()
     overall_row["Count"] = "ALL COUNTS"
     count_df_raw = pd.DataFrame(count_rows)
     display_df = pd.DataFrame(count_rows + [overall_row])
+
+    hdr_main_c1, hdr_main_c2 = st.columns([2.2, 1.1])
+    hdr_main_c1.caption(STAT_TOOLTIP_CUE)
+    show_main_diff = False
+    if show_mlb_cmp:
+        show_main_diff = hdr_main_c2.toggle(f"Show Diff vs. {bench_label}", value=True, key="co_main_show_diff")
+
+    def _fmt_main_cell(val, cnt_lbl: str, col_key: str, kind: str) -> str:
+        base = fmt_avg(val) if kind == "avg" else fmt_pct(val)
+        if not show_main_diff or base == "---":
+            return base
+        b_val = mlb_by_count.get(cnt_lbl, {}).get(col_key)
+        if b_val is None or pd.isna(b_val):
+            return base
+        diff = float(val) - float(b_val)
+        if kind == "avg":
+            if abs(diff) < 0.0005:
+                return f"{base} (.000)"
+            sign = "+" if diff > 0 else "-"
+            body = f"{abs(diff):.3f}".lstrip("0") if abs(diff) < 1.0 else f"{abs(diff):.3f}"
+            return f"{base} ({sign}{body})"
+        pp = diff * 100.0
+        if abs(pp) < 0.05:
+            pp = 0.0
+        return f"{base} ({pp:+.1f} pp)"
 
     display_table = pd.DataFrame({
         "Count": display_df["Count"],
@@ -254,15 +297,18 @@ def render_count_outcomes_tab(
         "BB": display_df["BB"],
         "HBP": display_df["HBP"],
         "HR": display_df["HR"],
-        "BA": display_df["BA"].apply(fmt_avg),
-        "OBP": display_df["OBP"].apply(fmt_avg),
-        "SLG": display_df["SLG"].apply(fmt_avg),
-        "K%": display_df["K%"].apply(fmt_pct),
-        "BB%": display_df["BB%"].apply(fmt_pct),
+        "Strike%": [_fmt_main_cell(v, c, "Strike%", "pct") for v, c in zip(display_df["Strike%"], display_df["Count"])],
+        "BA": [_fmt_main_cell(v, c, "BA", "avg") for v, c in zip(display_df["BA"], display_df["Count"])],
+        "OBP": [_fmt_main_cell(v, c, "OBP", "avg") for v, c in zip(display_df["OBP"], display_df["Count"])],
+        "SLG": [_fmt_main_cell(v, c, "SLG", "avg") for v, c in zip(display_df["SLG"], display_df["Count"])],
+        "K%": [_fmt_main_cell(v, c, "K%", "pct") for v, c in zip(display_df["K%"], display_df["Count"])],
+        "BB%": [_fmt_main_cell(v, c, "BB%", "pct") for v, c in zip(display_df["BB%"], display_df["Count"])],
         "Top Put-Away Pitch": display_df["Top Put-Away Pitch"],
     })
     cue_co1, cue_co2 = st.columns([3.15, 0.85])
-    cue_co1.caption(STAT_TOOLTIP_CUE)
+    cue_co1.caption(
+        f"Inline diffs show vs. **{bench_label}** (`pp` = percentage points)." if show_main_diff else "All 12 counts + ALL COUNTS summary."
+    )
     with cue_co2:
         render_stat_key_popover(display_table.columns)
     st.dataframe(
@@ -437,6 +483,17 @@ def render_count_outcomes_tab(
             row_disp: dict = {"Count": cnt, "PAs" if use_pa_only else "Pitches": tot_c}
             row_num: dict = {"Count": cnt, "Pitches": tot_c}
             row_low: dict[str, bool] = {}
+            if is_usage_mode:
+                all_val = 100.0 if tot_c > 0 else np.nan
+                all_bench = 100.0 if (diff_mix_toggle and m_tot_c > 0) else np.nan
+            else:
+                all_val = _compute_cell_metric(reaggregate_count_outcomes(c_slice), metric_key, tot_c)
+                all_bench = (
+                    _compute_cell_metric(reaggregate_count_outcomes(m_slice), metric_key, m_tot_c)
+                    if (diff_mix_toggle and not m_slice.empty)
+                    else np.nan
+                )
+            row_disp["All Pitches"] = _fmt_matrix_diff(all_val, all_bench, metric_kind) if diff_mix_toggle else _fmt_matrix_val(all_val, metric_kind)
             for p_col in ordered_pitches:
                 p_sub = c_slice[c_slice["pitch_name"] == p_col]
                 cell_pitches = int(p_sub["pitches"].sum()) if not p_sub.empty else 0
@@ -489,6 +546,17 @@ def render_count_outcomes_tab(
                 row_disp = {"Count": cnt, "PAs" if use_pa_only else "Pitches": tot_c}
                 row_num = {"Count": cnt, "Pitches": tot_c}
                 row_low = {}
+                if is_usage_mode:
+                    all_val = 100.0 if tot_c > 0 else np.nan
+                    all_bench = 100.0 if (diff_mix_toggle and m_tot_c > 0) else np.nan
+                else:
+                    all_val = _compute_cell_metric(summarize_pitch_group(c_slice), metric_key, tot_c) if not c_slice.empty else np.nan
+                    all_bench = (
+                        _compute_cell_metric(reaggregate_count_outcomes(m_slice), metric_key, m_tot_c)
+                        if (diff_mix_toggle and not m_slice.empty)
+                        else np.nan
+                    )
+                row_disp["All Pitches"] = _fmt_matrix_diff(all_val, all_bench, metric_kind) if diff_mix_toggle else _fmt_matrix_val(all_val, metric_kind)
                 for p_col in ordered_pitches:
                     p_sub = c_slice[c_slice["pitch_name"] == p_col]
                     cell_pitches = len(p_sub)
@@ -538,6 +606,8 @@ def render_count_outcomes_tab(
             def _style_matrix_frame(data: pd.DataFrame) -> pd.DataFrame:
                 css = pd.DataFrame("", index=data.index, columns=data.columns)
                 for i, row_low in enumerate(pct_rows_low_sample):
+                    if "All Pitches" in css.columns:
+                        css.at[data.index[i], "All Pitches"] = "background-color: rgba(76, 120, 168, 0.14); font-weight: 700;"
                     for p_col in ordered_pitches:
                         if p_col in css.columns:
                             css.at[data.index[i], p_col] = _style_funnel_diff_cell(
@@ -600,6 +670,7 @@ def render_count_outcomes_tab(
     drill_count = st.selectbox("Inspect Count:", ALL_COUNTS, index=ALL_COUNTS.index("1-2"), key="co_drill")
 
     # Gather exact per-pitch metrics (prefer sequencing Parquet in Full League / Benchmark mode for exact Hard-Hit/EV split!)
+    drill_overall: dict = {}
     drill_by_pitch = pd.DataFrame()
     tot_p = 0
     if is_full_league:
@@ -614,12 +685,13 @@ def render_count_outcomes_tab(
                 count_str=drill_count,
             )
             if not drill_seq_slice.empty:
-                drill_ov, drill_by_pitch = reaggregate_sequencing(drill_seq_slice)
-                tot_p = int(drill_ov["Pitches"])
+                drill_overall, drill_by_pitch = reaggregate_sequencing(drill_seq_slice)
+                tot_p = int(drill_overall["Pitches"])
         if drill_by_pitch.empty:
             drill_co = all_cnt_co[all_cnt_co["count_str"] == drill_count]
             tot_p = int(drill_co["pitches"].sum())
             if tot_p > 0:
+                drill_overall = reaggregate_count_outcomes(drill_co)
                 p_rows_fb = []
                 for p_name, grp in drill_co.groupby("pitch_name", observed=True):
                     st_p = reaggregate_count_outcomes(grp)
@@ -631,6 +703,7 @@ def render_count_outcomes_tab(
         drill_all = all_cnt_sub[all_cnt_sub["count_str"] == drill_count]
         tot_p = len(drill_all)
         if tot_p > 0:
+            drill_overall = summarize_pitch_group(drill_all)
             p_rows_live = []
             for p_name, grp in drill_all.groupby("pitch_name", observed=True):
                 st_p = summarize_pitch_group(grp)
@@ -644,6 +717,7 @@ def render_count_outcomes_tab(
         return
 
     # Aligned benchmark per-pitch stats for inline diffs in drill_count
+    bench_drill_overall: dict = {}
     bench_drill_by_pitch = pd.DataFrame()
     if show_mlb_cmp:
         b_seq = bench_bundle.get("sequencing", pd.DataFrame())
@@ -657,11 +731,12 @@ def render_count_outcomes_tab(
                 count_str=drill_count,
             )
             if not b_seq_slice.empty:
-                _, bench_drill_by_pitch = reaggregate_sequencing(b_seq_slice)
+                bench_drill_overall, bench_drill_by_pitch = reaggregate_sequencing(b_seq_slice)
         if bench_drill_by_pitch.empty and not mlb_all_co.empty:
             md = mlb_all_co[mlb_all_co["count_str"] == drill_count]
             md_tot = float(md["pitches"].sum()) if not md.empty else 0.0
             if md_tot > 0:
+                bench_drill_overall = reaggregate_count_outcomes(md)
                 b_rows_fb = []
                 for p_name, grp_m in md.groupby("pitch_name", observed=True):
                     agg_m = reaggregate_count_outcomes(grp_m)
@@ -669,6 +744,22 @@ def render_count_outcomes_tab(
                     agg_m["Usage%"] = agg_m["Pitches"] / md_tot * 100.0
                     b_rows_fb.append(agg_m)
                 bench_drill_by_pitch = pd.DataFrame(b_rows_fb).sort_values("Pitches", ascending=False).reset_index(drop=True)
+
+    # Prominent 4-card Count Baseline Strip above Outcome Story
+    db1, db2, db3, db4 = st.columns(4)
+    if show_mlb_cmp and bench_drill_overall:
+        ds_d, ds_c = fmt_delta_vs_mlb(drill_overall.get("Strike%"), bench_drill_overall.get("Strike%"), kind="pct", higher_is_better=True, bench_label=bench_label)
+        dip_d, _ = fmt_delta_vs_mlb(drill_overall.get("In-Play%"), bench_drill_overall.get("In-Play%"), kind="pct", higher_is_better=False, bench_label=bench_label)
+        dba_d, dba_c = fmt_delta_vs_mlb(drill_overall.get("BA"), bench_drill_overall.get("BA"), kind="avg", higher_is_better=False, bench_label=bench_label)
+        db1.metric(f"{drill_count} All Pitches Strike%", fmt_pct(drill_overall.get("Strike%")), delta=ds_d, delta_color=ds_c, help=col_tip("All Pitches Strike%"))
+        db2.metric(f"{drill_count} CS% + Swing% (1 − Ball%)", f"{fmt_pct(drill_overall.get('CS%'))} + {fmt_pct(drill_overall.get('Swing%'))}", delta=f"Ball% {fmt_pct(drill_overall.get('Ball%'))}", delta_color="off", help=col_tip("All Pitches (Baseline)"))
+        db3.metric(f"{drill_count} In-Play%", fmt_pct(drill_overall.get("In-Play%")), delta=dip_d, delta_color="off", help=col_tip("In-Play%"))
+        db4.metric(f"{drill_count} Ending BA", fmt_avg(drill_overall.get("BA")), delta=dba_d, delta_color=dba_c, help=col_tip("BA"))
+    else:
+        db1.metric(f"{drill_count} All Pitches Strike%", fmt_pct(drill_overall.get("Strike%")), delta=f"CS {fmt_pct(drill_overall.get('CS%'))} + Sw {fmt_pct(drill_overall.get('Swing%'))}", delta_color="off", help=col_tip("All Pitches Strike%"))
+        db2.metric(f"{drill_count} CS% + Swing% (1 − Ball%)", f"{fmt_pct(drill_overall.get('CS%'))} + {fmt_pct(drill_overall.get('Swing%'))}", delta=f"Ball% {fmt_pct(drill_overall.get('Ball%'))}", delta_color="off", help=col_tip("All Pitches (Baseline)"))
+        db3.metric(f"{drill_count} In-Play%", fmt_pct(drill_overall.get("In-Play%")), delta=f"{int(drill_overall.get('BIP', 0)):,} BIP / {tot_p:,}p", delta_color="off", help=col_tip("In-Play%"))
+        db4.metric(f"{drill_count} Ending BA", fmt_avg(drill_overall.get("BA")), delta=f"xRV/100 {fmt_signed(drill_overall.get('xRV/100'), decimals=2)}", delta_color="off", help=col_tip("BA"))
 
     # 100-Pitch Outcome Story Chart (Plotly) directly above Single-Count Drill-Down table
     st.markdown(f"**100-Pitch Outcome Story — `{drill_count}` Count**")
@@ -694,6 +785,9 @@ def render_count_outcomes_tab(
         bench_by_pitch_df=bench_drill_by_pitch if show_drill_diff else None,
         show_diff=show_drill_diff,
         count_str=drill_count,
+        overall_baseline=drill_overall,
+        bench_overall=bench_drill_overall if show_drill_diff else None,
+        include_baseline_row=True,
     )
     dcue_c, dk_c = st.columns([3.15, 0.85])
     dcue_c.caption(STAT_TOOLTIP_CUE)
@@ -708,6 +802,8 @@ def render_count_outcomes_tab(
     )
 
     d_notes = []
+    if drill_view in ("Pitch Story", "100% Pitch Breakdown"):
+        d_notes.append("Pinned **⚾ All Pitches (Baseline)** row sets the count norm; `Strike% vs. Count Avg` shows pp above/below it.")
     if drill_view == "100% Pitch Breakdown":
         d_notes.append("Every pitch thrown is accounted for: `Ball% + Called Strike% + Whiff% (All) + Foul% + In-Play% = 100%`.")
     if drill_meta["omitted_k_note"]:

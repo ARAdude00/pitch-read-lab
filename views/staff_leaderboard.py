@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from src.constants import COUNT_GROUPS, fmt_avg
+from src.constants import COUNT_GROUPS, fmt_avg, fmt_delta_vs_mlb, fmt_pct, fmt_signed
 from src.glossary import (
     STAT_TOOLTIP_CUE,
     build_column_config,
@@ -23,6 +23,7 @@ SORT_SPEC = {
     "Runs Saved / 100 (Best → Worst)": ("Runs Saved/100", False),
     "xwOBA Allowed (Low → High)": ("xwOBA", True),
     "BA Allowed (Low → High)": ("BA", True),
+    "Strike% (High → Low)": ("Strike%", False),
     "Whiff% (High → Low)": ("Whiff%", False),
     "CSW% (High → Low)": ("CSW%", False),
     "K% (High → Low)": ("K%", False),
@@ -30,7 +31,7 @@ SORT_SPEC = {
     "Hard-Hit% (Low → High)": ("Hard-Hit%", True),
 }
 
-PCT_COLS = {"Whiff%", "CSW%", "K%", "BB%", "Hard-Hit%", "Barrel%"}
+PCT_COLS = {"Strike%", "Whiff%", "CSW%", "K%", "BB%", "Hard-Hit%", "Barrel%"}
 
 
 def _format_display_table(raw_df: pd.DataFrame, is_team_mode: bool) -> pd.DataFrame:
@@ -52,6 +53,7 @@ def _format_display_table(raw_df: pd.DataFrame, is_team_mode: bool) -> pd.DataFr
         "xwOBA": raw_df["xwOBA"].round(3),
         "K%": (raw_df["K%"] * 100.0).round(1),
         "BB%": (raw_df["BB%"] * 100.0).round(1),
+        "Strike%": (raw_df["Strike%"] * 100.0).round(1),
         "Whiff%": (raw_df["Whiff%"] * 100.0).round(1),
         "CSW%": (raw_df["CSW%"] * 100.0).round(1),
         "Avg EV (mph)": raw_df["Avg EV"].round(1),
@@ -72,6 +74,7 @@ STYLER_FORMATS = {
     "xwOBA": "{:.3f}",
     "K%": "{:.1f}%",
     "BB%": "{:.1f}%",
+    "Strike%": "{:.1f}%",
     "Whiff%": "{:.1f}%",
     "CSW%": "{:.1f}%",
     "Avg EV (mph)": "{:.1f}",
@@ -83,8 +86,11 @@ STYLER_FORMATS = {
 
 
 def _highlight_bench_row(row: pd.Series, id_col: str, pinned_label: str) -> list[str]:
-    if str(row.get(id_col, "")) == pinned_label:
-        return ["background-color: rgba(76, 120, 168, 0.20); font-weight: 700;" for _ in row]
+    val = str(row.get(id_col, ""))
+    if val == pinned_label:
+        return ["background-color: rgba(76, 120, 168, 0.22); font-weight: 700;" for _ in row]
+    if val == "⭐ STAFF TOTAL":
+        return ["background-color: rgba(44, 160, 44, 0.16); font-weight: 700;" for _ in row]
     return ["" for _ in row]
 
 
@@ -242,6 +248,7 @@ def render_staff_leaderboard_tab(
         if lb_count != "All Counts":
             lb_df = lb_df[lb_df["count_grp"] == lb_count]
 
+        team_tot_pg = summarize_pitch_group(lb_df) if not lb_df.empty else None
         staff_rows = []
         for (_, pname), grp in lb_df.groupby(["pitcher", "pitcher_name"], observed=True):
             if len(grp) < min_p_lb:
@@ -263,6 +270,7 @@ def render_staff_leaderboard_tab(
                 "xwOBA": pg["xwOBA"],
                 "K%": pg["K%"],
                 "BB%": pg["BB%"],
+                "Strike%": pg["Strike%"],
                 "Whiff%": pg["Whiff%"],
                 "CSW%": pg["CSW%"],
                 "Avg EV": pg["Avg_EV"],
@@ -303,17 +311,68 @@ def render_staff_leaderboard_tab(
             pinned_team_code=pinned_team_code,
         )
 
+    # 5-card Team Staff vs. Benchmark summary strip for single-team staff view
+    staff_total_row = None
+    if not is_full_league and team_tot_pg is not None and team_tot_pg["Pitches"] > 0:
+        vc_all = lb_df["pitch_name"].value_counts() if not lb_df.empty else pd.Series(dtype=int)
+        top_all_p = f"{vc_all.index[0]} ({vc_all.iloc[0] / len(lb_df) * 100:.0f}%)" if not vc_all.empty else "---"
+        staff_total_row = {
+            "Pitcher": "⭐ STAFF TOTAL",
+            "Role": "ALL",
+            "Throws": "ALL",
+            "Pitches": team_tot_pg["Pitches"],
+            "PA": team_tot_pg["PA"],
+            "BA": team_tot_pg["BA"],
+            "OBP": team_tot_pg["OBP"],
+            "xwOBA": team_tot_pg["xwOBA"],
+            "K%": team_tot_pg["K%"],
+            "BB%": team_tot_pg["BB%"],
+            "Strike%": team_tot_pg["Strike%"],
+            "Whiff%": team_tot_pg["Whiff%"],
+            "CSW%": team_tot_pg["CSW%"],
+            "Avg EV": team_tot_pg["Avg_EV"],
+            "Hard-Hit%": team_tot_pg["HardHit%"],
+            "Barrel%": team_tot_pg["Barrel%"],
+            "Runs Saved/100": team_tot_pg["RV/100"],
+            "xRV/100": team_tot_pg["xRV/100"],
+            "Primary Pitch": top_all_p,
+        }
+        sk1, sk2, sk3, sk4, sk5 = st.columns(5)
+        if mlb_avg_row is not None:
+            sd, sc = fmt_delta_vs_mlb(team_tot_pg["Strike%"], mlb_avg_row.get("Strike%"), kind="pct", higher_is_better=True, bench_label=bench_label)
+            bd, bc = fmt_delta_vs_mlb(team_tot_pg["BA"], mlb_avg_row.get("BA"), kind="avg", higher_is_better=False, bench_label=bench_label)
+            xd, xc = fmt_delta_vs_mlb(team_tot_pg["xwOBA"], mlb_avg_row.get("xwOBA"), kind="avg", higher_is_better=False, bench_label=bench_label)
+            cd, cc = fmt_delta_vs_mlb(team_tot_pg["CSW%"], mlb_avg_row.get("CSW%"), kind="pct", higher_is_better=True, bench_label=bench_label)
+            rd, rc = fmt_delta_vs_mlb(team_tot_pg["xRV/100"], mlb_avg_row.get("xRV/100"), kind="num", decimals=2, higher_is_better=True, bench_label=bench_label)
+            sk1.metric("Overall Strike%", fmt_pct(team_tot_pg["Strike%"]), delta=sd, delta_color=sc, help=col_tip("Overall Strike%"))
+            sk2.metric("BA Allowed", fmt_avg(team_tot_pg["BA"]), delta=bd, delta_color=bc, help=col_tip("BA"))
+            sk3.metric("xwOBA Allowed", fmt_avg(team_tot_pg["xwOBA"]), delta=xd, delta_color=xc, help=col_tip("xwOBA"))
+            sk4.metric("CSW%", fmt_pct(team_tot_pg["CSW%"]), delta=cd, delta_color=cc, help=col_tip("CSW%"))
+            sk5.metric("xRV/100", fmt_signed(team_tot_pg["xRV/100"], decimals=2), delta=rd, delta_color=rc, help=col_tip("xRV/100"))
+        else:
+            st_sub = f"CS {fmt_pct(team_tot_pg['CS%'])} + Sw {fmt_pct(team_tot_pg['Swing%'])}"
+            sk1.metric("Overall Strike%", fmt_pct(team_tot_pg["Strike%"]), delta=st_sub, delta_color="off", help=col_tip("Overall Strike%"))
+            sk2.metric("BA Allowed", fmt_avg(team_tot_pg["BA"]), help=col_tip("BA"))
+            sk3.metric("xwOBA Allowed", fmt_avg(team_tot_pg["xwOBA"]), help=col_tip("xwOBA"))
+            sk4.metric("CSW%", fmt_pct(team_tot_pg["CSW%"]), help=col_tip("CSW%"))
+            sk5.metric("xRV/100", fmt_signed(team_tot_pg["xRV/100"], decimals=2), help=col_tip("xRV/100"))
+
     table_raw = lb_raw.copy()
+    pinned_rows: list[dict] = []
     if mlb_avg_row is not None:
         pinned = {c: mlb_avg_row.get(c, np.nan) for c in table_raw.columns}
         if not is_team_mode and "Team" not in table_raw.columns:
             pinned.pop("Team", None)
-        table_raw = pd.concat([pd.DataFrame([pinned]), table_raw], ignore_index=True)
+        pinned_rows.append(pinned)
+    if staff_total_row is not None:
+        pinned_rows.append({c: staff_total_row.get(c, np.nan) for c in table_raw.columns})
+    if pinned_rows:
+        table_raw = pd.concat([pd.DataFrame(pinned_rows), table_raw], ignore_index=True)
 
     lb_display = _format_display_table(table_raw, is_team_mode=is_team_mode)
     id_col = "Team" if is_team_mode else "Pitcher"
     styled = lb_display.style.format(STYLER_FORMATS, na_rep="---")
-    if mlb_avg_row is not None:
+    if pinned_rows:
         styled = styled.apply(_highlight_bench_row, id_col=id_col, pinned_label=pinned_label, axis=1)
     col_cfg = build_column_config(
         lb_display.columns,

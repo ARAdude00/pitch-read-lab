@@ -265,6 +265,237 @@ def summarize_pitch_group(sub_df: pd.DataFrame) -> dict:
     }
 
 
+def _derive_row_strike_pct(row: pd.Series | dict) -> float:
+    """Resolve Strike% (CS% + Swing% == 1 - Ball%) from counts or rates cleanly."""
+    def _num(key: str) -> float:
+        val = row.get(key)
+        if val is None or pd.isna(val):
+            return float("nan")
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return float("nan")
+
+    pitches = _num("Pitches")
+    cs = _num("CalledStrikes")
+    sw = _num("Swings")
+    if not np.isnan(pitches) and pitches > 0 and not np.isnan(cs) and not np.isnan(sw):
+        return (cs + sw) / pitches
+
+    cs_pct = _num("CS%")
+    if np.isnan(cs_pct):
+        cs_pct = _num("Called Strike%")
+    sw_pct = _num("Swing%")
+    if not np.isnan(cs_pct) and not np.isnan(sw_pct):
+        return cs_pct + sw_pct
+
+    st_pct = _num("Strike%")
+    if not np.isnan(st_pct):
+        return st_pct
+
+    ball_pct = _num("Ball%")
+    if not np.isnan(ball_pct):
+        return 1.0 - ball_pct
+
+    strike_n = _num("Strike_N")
+    if not np.isnan(pitches) and pitches > 0 and not np.isnan(strike_n):
+        return strike_n / pitches
+    return float("nan")
+
+
+def _weighted_avg(df: pd.DataFrame, val_col: str, weight_col: str) -> float:
+    if val_col not in df.columns or weight_col not in df.columns:
+        return float("nan")
+    vals = pd.to_numeric(df[val_col], errors="coerce")
+    wts = pd.to_numeric(df[weight_col], errors="coerce").fillna(0.0)
+    mask = vals.notna() & (wts > 0)
+    if not bool(mask.any()):
+        return float("nan")
+    return float((vals.loc[mask] * wts.loc[mask]).sum() / wts.loc[mask].sum())
+
+
+def compute_count_strike_baseline_and_deltas(
+    by_pitch_df: pd.DataFrame,
+    overall_stats: dict | None = None,
+) -> tuple[dict, pd.DataFrame]:
+    """Compute an internal All Pitches (Baseline) summary and attach Strike% vs. Count Avg deltas per pitch."""
+    empty_base = {
+        "Pitch Type": "⚾ All Pitches (Baseline)",
+        "Pitches": 0,
+        "Usage%": 100.0,
+        "Strike%": np.nan,
+        "Count_Baseline_Strike%": np.nan,
+        "Strike%_vs_Count_Avg": 0.0,
+        "Strike%_vs_Count_Avg_pp": 0.0,
+    }
+    if by_pitch_df is None or by_pitch_df.empty:
+        if overall_stats and int(overall_stats.get("Pitches", 0) or 0) > 0:
+            base = dict(overall_stats)
+            b_strike = _derive_row_strike_pct(base)
+            base["Pitch Type"] = "⚾ All Pitches (Baseline)"
+            base["Usage%"] = 100.0
+            base["Strike%"] = b_strike
+            base["Count_Baseline_Strike%"] = b_strike
+            base["Strike%_vs_Count_Avg"] = 0.0
+            base["Strike%_vs_Count_Avg_pp"] = 0.0
+            return base, pd.DataFrame()
+        return empty_base, pd.DataFrame()
+
+    if overall_stats and int(overall_stats.get("Pitches", 0) or 0) > 0:
+        baseline = dict(overall_stats)
+    else:
+        count_cols = [
+            "Pitches", "Takes", "CalledStrikes", "BallsThrown", "Swings", "Whiffs",
+            "Fouls", "BIP", "CSW", "InZone", "Strike_N", "HardHit_N", "WeakContact_N",
+            "PA", "AB", "Hits", "TB", "Outs", "K", "BIP_Outs", "BB", "HBP", "HR", "SF",
+        ]
+        baseline = {}
+        for col in count_cols:
+            if col in by_pitch_df.columns and by_pitch_df[col].notna().any():
+                baseline[col] = int(round(float(pd.to_numeric(by_pitch_df[col], errors="coerce").fillna(0).sum())))
+
+        pitches = float(baseline.get("Pitches", 0) or 0)
+        ab = float(baseline.get("AB", 0) or 0)
+        pa = float(baseline.get("PA", 0) or 0)
+        sw = float(baseline.get("Swings", 0) or 0)
+        bip = float(baseline.get("BIP", 0) or 0)
+
+        baseline["Has_HardHit"] = (
+            bool(by_pitch_df["Has_HardHit"].fillna(False).all())
+            if "Has_HardHit" in by_pitch_df.columns
+            else ("HardHit_N" in by_pitch_df.columns and bool(by_pitch_df["HardHit_N"].notna().all()))
+        )
+
+        # Rates from summed counts where present, else weighted average across pitch rows
+        if pitches > 0:
+            if "CalledStrikes" in baseline:
+                cs_pct = baseline["CalledStrikes"] / pitches
+            else:
+                cs_pct = _weighted_avg(by_pitch_df, "CS%", "Pitches")
+                if np.isnan(cs_pct):
+                    cs_pct = _weighted_avg(by_pitch_df, "Called Strike%", "Pitches")
+            sw_pct = (sw / pitches) if "Swings" in baseline else _weighted_avg(by_pitch_df, "Swing%", "Pitches")
+            ball_pct = (
+                (baseline["BallsThrown"] / pitches)
+                if "BallsThrown" in baseline
+                else _weighted_avg(by_pitch_df, "Ball%", "Pitches")
+            )
+            foul_pct = (
+                (baseline["Fouls"] / pitches)
+                if "Fouls" in baseline
+                else _weighted_avg(by_pitch_df, "Foul%", "Pitches")
+            )
+            wh_all = (
+                (baseline["Whiffs"] / pitches)
+                if "Whiffs" in baseline
+                else _weighted_avg(by_pitch_df, "Whiff% (All)", "Pitches")
+            )
+            ip_pct = (
+                (bip / pitches)
+                if "BIP" in baseline
+                else _weighted_avg(by_pitch_df, "In-Play%", "Pitches")
+            )
+            csw_pct = (
+                (baseline["CSW"] / pitches)
+                if "CSW" in baseline
+                else _weighted_avg(by_pitch_df, "CSW%", "Pitches")
+            )
+            zone_pct = (
+                (baseline["InZone"] / pitches)
+                if "InZone" in baseline
+                else _weighted_avg(by_pitch_df, "Zone%", "Pitches")
+            )
+            take_pct = (
+                (baseline["Takes"] / pitches)
+                if "Takes" in baseline
+                else _weighted_avg(by_pitch_df, "Take%", "Pitches")
+            )
+        else:
+            cs_pct = sw_pct = ball_pct = foul_pct = wh_all = ip_pct = csw_pct = zone_pct = take_pct = np.nan
+
+        if "Swings" in baseline and "Whiffs" in baseline and sw > 0:
+            wh_rate = baseline["Whiffs"] / sw
+        elif "Swings" in by_pitch_df.columns:
+            wh_rate = _weighted_avg(by_pitch_df, "Whiff/Swing%", "Swings")
+            if np.isnan(wh_rate):
+                wh_rate = _weighted_avg(by_pitch_df, "Whiff%", "Swings")
+        else:
+            wh_rate = _weighted_avg(by_pitch_df, "Whiff/Swing%", "Pitches")
+
+        baseline.update({
+            "Take%": take_pct,
+            "CS%": cs_pct,
+            "Called Strike%": cs_pct,
+            "Ball%": ball_pct,
+            "Swing%": sw_pct,
+            "Whiff%": wh_rate,
+            "Whiff/Swing%": wh_rate,
+            "Whiff% (All)": wh_all,
+            "Foul%": foul_pct,
+            "In-Play%": ip_pct,
+            "CSW%": csw_pct,
+            "Zone%": zone_pct,
+            "BA": (baseline["Hits"] / ab) if ("Hits" in baseline and ab > 0) else _weighted_avg(by_pitch_df, "BA", "AB" if "AB" in by_pitch_df.columns else "Pitches"),
+            "OBP": (
+                (baseline["Hits"] + baseline.get("BB", 0) + baseline.get("HBP", 0))
+                / (ab + baseline.get("BB", 0) + baseline.get("HBP", 0) + baseline.get("SF", 0))
+                if ("Hits" in baseline and (ab + baseline.get("BB", 0) + baseline.get("HBP", 0) + baseline.get("SF", 0)) > 0)
+                else _weighted_avg(by_pitch_df, "OBP", "PA" if "PA" in by_pitch_df.columns else "Pitches")
+            ),
+            "SLG": (
+                baseline["TB"] / ab
+                if ("TB" in baseline and ab > 0)
+                else _weighted_avg(by_pitch_df, "SLG", "AB" if "AB" in by_pitch_df.columns else "Pitches")
+            ),
+            "K%": (baseline["K"] / pa) if ("K" in baseline and pa > 0) else _weighted_avg(by_pitch_df, "K%", "PA" if "PA" in by_pitch_df.columns else "Pitches"),
+            "BB%": (baseline["BB"] / pa) if ("BB" in baseline and pa > 0) else _weighted_avg(by_pitch_df, "BB%", "PA" if "PA" in by_pitch_df.columns else "Pitches"),
+            "xwOBA": _weighted_avg(by_pitch_df, "xwOBA", "PA" if "PA" in by_pitch_df.columns else "Pitches"),
+            "wOBA": _weighted_avg(by_pitch_df, "wOBA", "PA" if "PA" in by_pitch_df.columns else "Pitches"),
+            "xwOBAcon": _weighted_avg(by_pitch_df, "xwOBAcon", "BIP" if "BIP" in by_pitch_df.columns else "Pitches"),
+            "BIP_xBA": _weighted_avg(by_pitch_df, "BIP_xBA", "BIP" if "BIP" in by_pitch_df.columns else "Pitches"),
+            "xBA": _weighted_avg(by_pitch_df, "xBA", "BIP" if "BIP" in by_pitch_df.columns else "Pitches"),
+            "Avg_EV": _weighted_avg(by_pitch_df, "Avg_EV", "Tracked_BIP" if "Tracked_BIP" in by_pitch_df.columns else ("BIP" if "BIP" in by_pitch_df.columns else "Pitches")),
+            "HardHit%": _weighted_avg(by_pitch_df, "HardHit%", "Tracked_BIP" if "Tracked_BIP" in by_pitch_df.columns else ("BIP" if "BIP" in by_pitch_df.columns else "Pitches")),
+            "Barrel%": _weighted_avg(by_pitch_df, "Barrel%", "BIP" if "BIP" in by_pitch_df.columns else "Pitches"),
+            "GB%": _weighted_avg(by_pitch_df, "GB%", "BIP" if "BIP" in by_pitch_df.columns else "Pitches"),
+            "LD%": _weighted_avg(by_pitch_df, "LD%", "BIP" if "BIP" in by_pitch_df.columns else "Pitches"),
+            "FB%": _weighted_avg(by_pitch_df, "FB%", "BIP" if "BIP" in by_pitch_df.columns else "Pitches"),
+            "RV/100": _weighted_avg(by_pitch_df, "RV/100", "Pitches"),
+            "RV100": _weighted_avg(by_pitch_df, "RV/100", "Pitches"),
+            "xRV/100": _weighted_avg(by_pitch_df, "xRV/100", "Pitches"),
+            "xRV100": _weighted_avg(by_pitch_df, "xRV/100", "Pitches"),
+        })
+
+    # Ensure Strike% strictly honors CS% + Swing% (1 - Ball%)
+    b_strike = _derive_row_strike_pct(baseline)
+    baseline["Pitch Type"] = "⚾ All Pitches (Baseline)"
+    baseline["Usage%"] = 100.0
+    baseline["Strike%"] = b_strike
+    baseline["Count_Baseline_Strike%"] = b_strike
+    baseline["Strike%_vs_Count_Avg"] = 0.0
+    baseline["Strike%_vs_Count_Avg_pp"] = 0.0
+
+    work = by_pitch_df.copy()
+    row_strikes = [_derive_row_strike_pct(r) for _, r in work.iterrows()]
+    if "Strike%" not in work.columns:
+        work["Strike%"] = row_strikes
+    else:
+        existing_s = pd.to_numeric(work["Strike%"], errors="coerce")
+        work["Strike%"] = [
+            float(ev) if pd.notna(ev) else rs for ev, rs in zip(existing_s, row_strikes)
+        ]
+
+    deltas = [
+        (float(rs) - float(b_strike)) if (not np.isnan(rs) and not np.isnan(b_strike)) else np.nan
+        for rs in row_strikes
+    ]
+    work["Count_Baseline_Strike%"] = b_strike
+    work["Strike%_vs_Count_Avg"] = deltas
+    work["Strike%_vs_Count_Avg_pp"] = [d * 100.0 if not np.isnan(d) else np.nan for d in deltas]
+    return baseline, work
+
+
+
 def filter_league_df(
     league_df: pd.DataFrame,
     staff_role_filter: str | None = None,

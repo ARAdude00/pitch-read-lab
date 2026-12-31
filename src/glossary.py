@@ -120,7 +120,7 @@ GLOSSARY_ENTRIES: list[dict] = [
         "tooltip": "Share of all pitches resulting in a strike or ball in play — (Called Strikes + Whiffs + Fouls + BIP) ÷ Total Pitches (all non-ball/non-HBP pitches).",
         "dugout_read": "Every pitch that wasn't a ball or hit-by-pitch: called strikes, whiffs, fouls, and balls put in play. High Strike% means the pitcher is attacking the zone or earning swings and avoiding free passes.",
         "scale": "Good: 66%+ | MLB Avg: ~64% | Danger: <60%.",
-        "aliases": ["Strike %"],
+        "aliases": ["Strike %", "Overall Strike%", "All Pitches Strike%"],
     },
     {
         "key": "Whiff% (All)",
@@ -521,6 +521,15 @@ STAT_HELP.update({
     "Top Pitch": "Most frequently thrown pitch for that entity or count cell (amber pill badge on the Command Board).",
     # Funnel Matrix label variations
     "Swing %": "Share of all pitches the hitter offered at (Swings ÷ Total Pitches = Whiffs + Fouls + BIP).",
+    "Strike %": "Share of all pitches resulting in a strike or ball in play — CS% + Swing% (1 − Ball% = Called Strikes + Whiffs + Fouls + BIP ÷ Total Pitches).",
+    "Overall Strike%": "Share of all pitches resulting in a strike or ball in play — CS% + Swing% (1 − Ball% = Called Strikes + Whiffs + Fouls + BIP ÷ Total Pitches). MLB Avg ~64%.",
+    "All Pitches Strike%": "Share of all pitches resulting in a strike or ball in play — CS% + Swing% (1 − Ball% = Called Strikes + Whiffs + Fouls + BIP ÷ Total Pitches). MLB Avg ~64%.",
+    "Strike% vs. Count Avg": "Percentage-point difference between this pitch's Strike% and the pitcher/staff's own All Pitches Strike% baseline in this exact count (+ = throws more strikes than count norm; − = throws fewer strikes).",
+    "All Pitches": "Internal baseline across all pitch types combined in this count (Thrown % = 100%, Overall Strike% = CS% + Swing% = 1 − Ball%).",
+    "All Pitches (Baseline)": "Internal baseline across all pitch types combined in this count (Thrown % = 100%, Overall Strike% = CS% + Swing% = 1 − Ball%).",
+    "⚾ All Pitches (Baseline)": "Internal baseline across all pitch types combined in this count (Thrown % = 100%, Overall Strike% = CS% + Swing% = 1 − Ball%).",
+    "BA (Default)": "Actual Hits ÷ At-Bats. Good: <.220 | MLB Avg: ~.243 | Danger: .275+. Always check In-Play% and BIP on small samples.",
+    "Best in Count": "Pitcher with the most pitcher-favorable value for the active metric in that count (excluding low-sample cells when a qualified arm exists).",
     "Called Strike %": "Share of all pitches frozen for a called strike (Called Strikes ÷ Total Pitches).",
 })
 
@@ -553,6 +562,8 @@ def col_tip(col_name: str) -> str | None:
     # Dynamic benchmark diff columns (e.g. "xRV/100 vs. MLB Avg", "BA vs. LAD Staff", "xRV/100 Edge vs. MLB Avg")
     low = norm
     if "vs." in low or "edge vs." in low:
+        if "count avg" in low:
+            return STAT_HELP["Strike% vs. Count Avg"]
         prefix = low.split("edge vs.")[0].split("vs.")[0].strip()
         diff_rules = (
             ("bip xba", "BIP xBA difference vs. benchmark (negative = weaker expected contact allowed, better for pitcher)."),
@@ -591,6 +602,7 @@ def col_tip(col_name: str) -> str | None:
 
     # Dynamic benchmark value headers (e.g. "LAD Staff xRV/100", "MLB Avg In-Play%")
     bench_rules = (
+        ("overall strike%", STAT_HELP["Overall Strike%"]),
         ("whiff% (all)", STAT_HELP["Whiff% (All)"]),
         ("whiff/swing%", STAT_HELP["Whiff/Swing%"]),
         ("whiff%", STAT_HELP["Whiff%"]),
