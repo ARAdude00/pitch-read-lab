@@ -23,6 +23,7 @@ from views.count_outcomes import render_count_outcomes_tab
 from views.optimal_call import render_optimal_call_tab
 from views.sequencing import render_sequencing_tab
 from views.staff_leaderboard import render_staff_leaderboard_tab
+from views.team_stats import render_team_stats_tab
 
 st.set_page_config(
     page_title="Pitch Read & Sequencing Lab",
@@ -338,13 +339,14 @@ else:
 
 active_bench = {**bench_base, **bench_meta}
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "📊 Sequencing Lab",
     "📋 Count Outcomes (BA / Outs)",
     "🧠 Optimal Pitch Call (v2 Matchup)",
     "🎯 Coach vs. Model",
     "👥 Staff Leaderboard",
     "🟩 Command Center",
+    "🏟️ Team Stats & Matchups",
 ])
 
 with tab1:
@@ -434,6 +436,14 @@ with tab6:
         team_df=team_staff_df,
         start_dt=start_dt,
         end_dt=end_dt,
+    )
+
+with tab7:
+    render_team_stats_tab(
+        season_label=season_label,
+        years_list=years_list,
+        league_bundle=league_bundle,
+        active_team_code=team_code if (scope_mode == "Team Pitching Staff" and not is_full_league) else "SEA",
     )
 
 _release_memory()
